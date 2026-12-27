@@ -39,6 +39,7 @@ import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebView
 import android.widget.Button
+import android.widget.CheckBox
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.inputmethod.EditorInfo
@@ -107,6 +108,11 @@ class MainActivity : Activity() {
 
     private var screen: Screen = Screen.Dashboard
     private var manageSelected = mutableSetOf<String>()
+    /** Dashboard (Akun) select mode: checkboxes + bottom Export/Delete
+     *  bar, iOS parity. Kept in fields so a dashboard rebuild (filter
+     *  chip, quota refresh) does not lose the selection. */
+    private var dashboardSelectMode = false
+    private var dashboardSelected = mutableSetOf<String>()
     // Thread screen pieces kept across streaming updates, so the composer
     // draft and scroll position are never rebuilt under the user.
     private var threadMessages: LinearLayout? = null
@@ -168,6 +174,10 @@ class MainActivity : Activity() {
     private var updateCheckMessage: String? = null
     private var manualUpdateOverride: String? = null
     private var accountSearchQuery: String = ""
+    // Settings global-proxy card: last Test/Save/Clear result line,
+    // kept across the screen rebuild a save triggers.
+    private var globalProxyMessage: String? = null
+    private var globalProxyBusy = false
     // Window width the dashboard cards were sized for; rotation /
     // split-screen does not recreate the activity (configChanges),
     // so a width change rebuilds the dashboard (see below).
@@ -246,9 +256,7 @@ class MainActivity : Activity() {
                 popupHostLabel?.text = L10n.tr(host?.let { "Sign in \u00b7 $it" } ?: "Sign in")
             } else if (accountId == accountHostAccountId) {
                 val acc = store.account(accountId)
-                val route = acc?.proxy?.takeIf { it.isActive }?.let {
-                    " \u00b7 proxy ${it.type.label} ${it.host}:${it.port}"
-                } ?: " \u00b7 direct"
+                val route = acc?.let { proxyRouteSuffix(it) } ?: " \u00b7 direct"
                 accountHostLabel?.text = (host ?: acc?.homeHost ?: "") +
                     (acc?.let { " \u00b7 " + it.serviceLabel } ?: "") + route
             }
@@ -392,7 +400,11 @@ class MainActivity : Activity() {
         val popupId = activePopupAccountId
         if (popupId != null) { webViews.closePopup(popupId); return }
         when (val s = screen) {
-            Screen.Dashboard -> super.onBackPressed()
+            Screen.Dashboard -> if (dashboardSelectMode) {
+                dashboardSelectMode = false
+                dashboardSelected.clear()
+                show(Screen.Dashboard)
+            } else super.onBackPressed()
             Screen.Monitor, Screen.Groups, Screen.Settings -> show(Screen.Dashboard)
             is Screen.AccountDetail -> show(Screen.Dashboard)
             Screen.Manage -> show(manageReturn)
@@ -730,9 +742,34 @@ class MainActivity : Activity() {
         return row
     }
 
+    /** Effective proxy for [acc]: own active proxy, else the
+     *  Settings global proxy, else direct (WebViewManager). */
+    private fun effectiveProxy(acc: MuseAccount): EffectiveProxy =
+        webViews.effectiveProxy(acc)
+
+    /** Badge/health line naming the proxy source + verified exit IP. */
+    private fun proxyBadgeLine(acc: MuseAccount): String =
+        effectiveProxy(acc).badgeText(webViews.cachedExitIp(acc))
+
+    /** Host-label route suffix naming the proxy source. */
+    private fun proxyRouteSuffix(acc: MuseAccount): String {
+        val eff = effectiveProxy(acc)
+        val settings = eff.settings
+        return when {
+            eff.invalidGlobal -> " \u00b7 global proxy invalid"
+            settings == null -> " \u00b7 direct"
+            eff.source == ProxySource.GLOBAL ->
+                " \u00b7 global proxy ${settings.type.label} ${settings.host}:${settings.port}"
+            else ->
+                " \u00b7 account proxy ${settings.type.label} ${settings.host}:${settings.port}"
+        }
+    }
+
     /** SERVICE / AUTO-APPROVE / PROXY capsules. The service badge is
      *  always shown (Muse, ChatGPT, Custom, …); auto-approve only
-     *  exists for Muse; proxy only badges while actually enabled. */
+     *  exists for Muse; the proxy capsule names its source
+     *  (ACCOUNT vs GLOBAL) and only shows while a proxy is in
+     *  effect (or the stored global proxy is invalid). */
     private fun accountBadges(acc: MuseAccount, onDark: Boolean = false): View {
         val row = ui.row()
         row.addView(ui.accountBadge(
@@ -743,8 +780,14 @@ class MainActivity : Activity() {
                 "✓ AUTO-APPROVE · ${acc.autoApproveModeLabel}",
                 ui.warn, onDark), ui.lp(ui.wrap, start = 6))
         }
-        if (acc.proxy?.isActive == true) {
-            row.addView(ui.accountBadge("◎ PROXY", ui.indigo, onDark),
+        val eff = effectiveProxy(acc)
+        if (eff.invalidGlobal) {
+            row.addView(ui.accountBadge("◎ GLOBAL PROXY ✕", ui.danger, onDark),
+                ui.lp(ui.wrap, start = 6))
+        } else if (eff.isActive) {
+            row.addView(ui.accountBadge(
+                if (eff.source == ProxySource.GLOBAL) "◎ GLOBAL PROXY"
+                else "◎ ACCOUNT PROXY", ui.indigo, onDark),
                 ui.lp(ui.wrap, start = 6))
         }
         return row
@@ -1166,6 +1209,8 @@ class MainActivity : Activity() {
         col.addView(ui.spacer(16))
 
         if (store.accounts.isEmpty()) {
+            dashboardSelectMode = false
+            dashboardSelected.clear()
             val empty = ui.column()
             empty.gravity = Gravity.CENTER_HORIZONTAL
             empty.addView(ui.gradientTile("\ud83d\udc65", 84, 34f, 42))
@@ -1193,7 +1238,65 @@ class MainActivity : Activity() {
             return ui.scroll(page)
         }
 
-        // Chips: All / Active (no counts, iOS) + Manage on the right.
+        // Select mode (iOS parity): checkboxes on the deck card and
+        // grid cells, Select all / Deselect all, and a bottom
+        // Export + Delete bar. Toggles patch the views in place —
+        // rebuilding the dashboard per tap would reset the deck and
+        // scroll position under the user.
+        val selectCheckboxes = mutableListOf<Pair<String, CheckBox>>()
+        val selectPills = mutableListOf<Pair<String, TextView>>()
+        var selectAllBtn: TextView? = null
+        var selectCountLabel: TextView? = null
+        var selectExportBtn: Button? = null
+        var selectDeleteBtn: Button? = null
+        fun visibleAccountIds(): List<String> = store.accounts.filter {
+            !accountFilterActiveOnly || it.cookies.isNotEmpty()
+        }.map { it.id }
+        fun refreshSelectUi() {
+            // Drop ids that no longer exist (deleted elsewhere).
+            dashboardSelected.retainAll(store.accounts.map { it.id }.toSet())
+            for ((id, box) in selectCheckboxes) {
+                val want = id in dashboardSelected
+                if (box.isChecked != want) box.isChecked = want
+            }
+            for ((id, pill) in selectPills) {
+                pill.text = L10n.tr(
+                    if (id in dashboardSelected) "✓ Selected" else "Select")
+            }
+            val count = dashboardSelected.size
+            selectCountLabel?.text = L10n.tr("$count selected")
+            val vis = visibleAccountIds()
+            selectAllBtn?.text = L10n.tr(
+                if (vis.isNotEmpty() && vis.all { it in dashboardSelected })
+                    "Deselect all" else "Select all")
+            selectExportBtn?.apply {
+                text = L10n.tr("Export ($count)")
+                isEnabled = count > 0
+                alpha = if (count > 0) 1f else 0.4f
+            }
+            selectDeleteBtn?.apply {
+                text = L10n.tr("Delete ($count)")
+                isEnabled = count > 0
+                alpha = if (count > 0) 1f else 0.4f
+            }
+        }
+        fun setDashboardSelected(id: String, checked: Boolean) {
+            if (checked) dashboardSelected.add(id)
+            else dashboardSelected.remove(id)
+            refreshSelectUi()
+        }
+        fun toggleDashboardSelected(id: String) =
+            setDashboardSelected(id, id !in dashboardSelected)
+        fun registerSelectCheckbox(id: String, box: CheckBox) {
+            selectCheckboxes.add(id to box)
+            // Deck cards are rebuilt as the stack rotates; cap the
+            // stale refs (syncing a detached box is harmless, but
+            // the list must not grow for a whole session).
+            while (selectCheckboxes.size > 200) selectCheckboxes.removeAt(0)
+        }
+
+        // Chips: All / Active (no counts, iOS) + Select / Manage
+        // on the right (Done while selecting).
         val chipRow = ui.row()
         chipRow.addView(ui.chip("All", !accountFilterActiveOnly) {
             if (accountFilterActiveOnly) {
@@ -1206,12 +1309,48 @@ class MainActivity : Activity() {
             }
         }, ui.lp(ui.wrap))
         chipRow.addView(ui.spacer(0), ui.lp(0, 0, weight = 1f))
-        chipRow.addView(ui.textButton("Manage") {
-            manageReturn = Screen.Dashboard
-            manageSelected.clear()
-            show(Screen.Manage)
-        })
+        if (dashboardSelectMode) {
+            chipRow.addView(ui.textButton("Done") {
+                dashboardSelectMode = false
+                dashboardSelected.clear()
+                show(Screen.Dashboard)
+            })
+        } else {
+            chipRow.addView(ui.textButton("Select") {
+                dashboardSelectMode = true
+                dashboardSelected.clear()
+                show(Screen.Dashboard)
+            })
+            chipRow.addView(ui.textButton("Manage") {
+                manageReturn = Screen.Dashboard
+                manageSelected.clear()
+                show(Screen.Manage)
+            }, ui.lp(ui.wrap, start = 12))
+        }
         col.addView(chipRow)
+        if (dashboardSelectMode) {
+            // Select toolbar: count, Select all / Deselect all.
+            // Select all covers the accounts the All/Active filter
+            // shows; Deselect all clears the whole selection.
+            col.addView(ui.spacer(10))
+            val selectRow = ui.row()
+            selectCountLabel = ui.mutedLabel(
+                "${dashboardSelected.size} selected", 14f)
+            selectRow.addView(selectCountLabel)
+            selectRow.addView(ui.spacer(0), ui.lp(0, 0, weight = 1f))
+            selectAllBtn = ui.textButton("Select all") {
+                val vis = visibleAccountIds()
+                if (vis.isNotEmpty() &&
+                    vis.all { it in dashboardSelected }) {
+                    dashboardSelected.clear()
+                } else {
+                    dashboardSelected.addAll(vis)
+                }
+                refreshSelectUi()
+            }
+            selectRow.addView(selectAllBtn)
+            col.addView(selectRow)
+        }
         // Update chip on its own row, iOS green capsule + Later.
         // Tapping still goes to Settings, where Android downloads
         // and installs the .apk (iOS opens the release page).
@@ -1330,6 +1469,18 @@ class MainActivity : Activity() {
                 ellipsize = android.text.TextUtils.TruncateAt.END
             }, ui.lp(ui.match, top = 2))
             top.addView(names, ui.lp(0, weight = 1f, start = 12))
+            if (dashboardSelectMode) {
+                val box = ui.check("", acc.id in dashboardSelected)
+                box.tag = "deck-select"
+                box.contentDescription = L10n.tr("Select ${acc.name}")
+                // CompoundButton toggles itself before the click
+                // listener runs, so isChecked is the new state.
+                box.setOnClickListener {
+                    setDashboardSelected(acc.id, box.isChecked)
+                }
+                registerSelectCheckbox(acc.id, box)
+                top.addView(box, ui.lp(ui.wrap, start = 8))
+            }
             if (webViews.quota.isRefreshing(acc.id)) {
                 top.addView(ui.label("\u2026", 17f, nameColor, true,
                     translate = false), ui.lp(ui.wrap, start = 8))
@@ -1348,14 +1499,30 @@ class MainActivity : Activity() {
                 ui.lp(ui.match, ui.dp(124)))
             inner.addView(ui.spacer(14))
             val openRow = ui.row()
-            openRow.addView(ui.whitePillButton(
-                "Open", textColor = ui.scaledColor(acc.colorHex, 0.75)
-            ) { show(Screen.Account(acc.id)) }.apply { tag = "deck-open" })
-            openRow.addView(ui.ghostPillButton("Details", darkText = darkText) {
-                show(Screen.AccountDetail(acc.id))
-            }.apply { tag = "deck-details" }, ui.lp(ui.wrap, start = 10))
+            if (dashboardSelectMode) {
+                // No Open/Details while selecting: the pill toggles
+                // this account, same as tapping the card/checkbox.
+                val pill = ui.whitePillButton(
+                    if (acc.id in dashboardSelected) "✓ Selected" else "Select",
+                    textColor = ui.scaledColor(acc.colorHex, 0.75)
+                ) { toggleDashboardSelected(acc.id) }
+                pill.tag = "deck-open"
+                selectPills.add(acc.id to pill)
+                while (selectPills.size > 200) selectPills.removeAt(0)
+                openRow.addView(pill)
+            } else {
+                openRow.addView(ui.whitePillButton(
+                    "Open", textColor = ui.scaledColor(acc.colorHex, 0.75)
+                ) { show(Screen.Account(acc.id)) }.apply { tag = "deck-open" })
+                openRow.addView(ui.ghostPillButton("Details", darkText = darkText) {
+                    show(Screen.AccountDetail(acc.id))
+                }.apply { tag = "deck-details" }, ui.lp(ui.wrap, start = 10))
+            }
             inner.addView(openRow)
-            val card = ui.colorCard(inner, acc.colorHex) { show(Screen.Account(acc.id)) }
+            val card = ui.colorCard(inner, acc.colorHex) {
+                if (dashboardSelectMode) toggleDashboardSelected(acc.id)
+                else show(Screen.Account(acc.id))
+            }
             card.contentDescription = acc.name
             card.setOnLongClickListener { show(Screen.AccountDetail(acc.id)); true }
             return card
@@ -1471,7 +1638,8 @@ class MainActivity : Activity() {
             fun enableTree(v: View, root: Boolean = true) {
                 // Only the card itself and its Open button take
                 // taps; other children must not swallow them.
-                v.isClickable = root || v.tag == "deck-open" || v.tag == "deck-details"
+                v.isClickable = root || v.tag == "deck-open" ||
+                    v.tag == "deck-details" || v.tag == "deck-select"
                 v.isLongClickable = root
                 if (v is ViewGroup) {
                     for (i in 0 until v.childCount) enableTree(v.getChildAt(i), false)
@@ -1803,6 +1971,15 @@ class MainActivity : Activity() {
                 ellipsize = android.text.TextUtils.TruncateAt.END
             }, ui.lp(ui.match, top = 1))
             headRow.addView(names, ui.lp(0, weight = 1f, start = 8))
+            if (dashboardSelectMode) {
+                val box = ui.check("", acc.id in dashboardSelected)
+                box.contentDescription = L10n.tr("Select ${acc.name}")
+                box.setOnClickListener {
+                    setDashboardSelected(acc.id, box.isChecked)
+                }
+                registerSelectCheckbox(acc.id, box)
+                headRow.addView(box, ui.lp(ui.wrap, start = 4))
+            }
             if (webViews.quota.isRefreshing(acc.id)) {
                 headRow.addView(ui.label("\u2026", 15f, ui.muted, true,
                     translate = false), ui.lp(ui.wrap, start = 4))
@@ -1819,7 +1996,10 @@ class MainActivity : Activity() {
                 elevation = ui.dp(1).toFloat()
                 addView(cellInner)
                 isClickable = true
-                setOnClickListener { show(Screen.Account(acc.id)) }
+                setOnClickListener {
+                    if (dashboardSelectMode) toggleDashboardSelected(acc.id)
+                    else show(Screen.Account(acc.id))
+                }
                 setOnLongClickListener { show(Screen.AccountDetail(acc.id)); true }
                 contentDescription = acc.name
             }
@@ -1848,7 +2028,35 @@ class MainActivity : Activity() {
 
         val page = ui.column(col)
         page.setPadding(ui.dp(16), ui.dp(8), ui.dp(16), ui.dp(32))
-        return ui.scroll(page)
+        if (!dashboardSelectMode) return ui.scroll(page)
+
+        // Bottom action bar above the tab bar: Export + Delete for
+        // the selection, both disabled at 0 selected.
+        val bar = ui.row()
+        bar.setBackgroundColor(ui.card)
+        bar.setPadding(ui.dp(16), ui.dp(10), ui.dp(16), ui.dp(10))
+        selectExportBtn = ui.button(
+            "Export (${dashboardSelected.size})", primary = true) {
+            if (dashboardSelected.isEmpty()) return@button
+            exportSelectedDialog(dashboardSelected.toSet())
+        }
+        bar.addView(selectExportBtn, ui.lp(0, weight = 1f, end = 12))
+        selectDeleteBtn = ui.button(
+            "Delete (${dashboardSelected.size})", dangerBtn = true) {
+            if (dashboardSelected.isEmpty()) return@button
+            val ids = dashboardSelected.toSet()
+            val names = store.accounts.filter { it.id in ids }
+                .joinToString(", ") { it.name }
+            confirm("Delete ${ids.size} account(s)?",
+                "$names\n\nTheir saved sessions on this phone are wiped. The accounts themselves stay. This cannot be undone.",
+                "Delete") { deleteAccounts(ids, Screen.Dashboard) }
+        }
+        bar.addView(selectDeleteBtn, ui.lp(0, weight = 1f))
+        refreshSelectUi()
+        val shell = ui.column()
+        shell.addView(ui.scroll(page), LinearLayout.LayoutParams(ui.match, 0, 1f))
+        shell.addView(bar, LinearLayout.LayoutParams(ui.match, ui.wrap))
+        return shell
     }
 
     // ---- Tab Monitor ----
@@ -1938,6 +2146,8 @@ class MainActivity : Activity() {
                 inner.addView(row)
                 inner.addView(ui.spacer(12))
                 inner.addView(accountBadges(acc))
+                inner.addView(ui.spacer(6))
+                inner.addView(ui.mutedLabel(proxyBadgeLine(acc), 12f))
                 inner.addView(ui.spacer(12))
                 inner.addView(quotaRows(acc))
                 val card = ui.cardView(inner) { show(Screen.Account(acc.id)) }
@@ -2033,7 +2243,8 @@ class MainActivity : Activity() {
                 "(persistent notification, Stop button included), so approvals are clicked " +
                 "while you are away — even after closing the app from recents. It loads the " +
                 "muse.ai home page and opens the Approvals panel itself. Accounts with an active " +
-                "proxy are skipped in background mode (Android proxy is app-wide; their " +
+                "effective proxy (their own or the global one) are skipped in background mode " +
+                "(Android proxy is app-wide; their " +
                 "page is never fetched direct). Max ${AutoApproveService.MAX_ACCOUNTS} accounts. " +
                 "Uses some battery while on.", 13f))
         aaInner.addView(ui.spacer(8))
@@ -2104,10 +2315,17 @@ class MainActivity : Activity() {
         detailHead.addView(accountBadges(acc))
         detailHead.addView(ui.spacer(6))
         detailHead.addView(ui.mutedLabel(acc.homeUrl, 12f, translate = false))
-        acc.proxy?.let { proxy ->
-            detailHead.addView(ui.spacer(10))
-            detailHead.addView(ui.badge(proxy.badgeText, proxy.enabled),
-                ui.lp(ui.wrap))
+        detailHead.addView(ui.spacer(10))
+        detailHead.addView(ui.badge(
+            proxyBadgeLine(acc), effectiveProxy(acc).isActive), ui.lp(ui.wrap))
+        if (acc.proxy != null && acc.proxy?.enabled != true) {
+            detailHead.addView(ui.spacer(6))
+            detailHead.addView(ui.mutedLabel(
+                if (effectiveProxy(acc).source == ProxySource.GLOBAL) {
+                    "Its own account proxy is off, so the global proxy applies."
+                } else {
+                    "Its own account proxy is off."
+                }, 12f))
         }
         col.addView(ui.cardView(detailHead))
         col.addView(ui.spacer(16))
@@ -2133,6 +2351,39 @@ class MainActivity : Activity() {
             proxyReturn = Screen.AccountDetail(acc.id)
             show(Screen.Proxy(acc.id))
         }, ui.lp(ui.match))
+        val detailEff = effectiveProxy(acc)
+        if (detailEff.isActive) {
+            col.addView(ui.spacer(10))
+            val checkLabel = ui.mutedLabel(
+                webViews.cachedExitIp(acc)?.let {
+                    "${detailEff.sourceLabel} \u00b7 Exit IP $it"
+                } ?: "", 13f)
+            lateinit var checkBtn: Button
+            checkBtn = ui.button("Check IP") {
+                val settings = detailEff.settings ?: return@button
+                checkBtn.isEnabled = false
+                checkLabel.text = L10n.tr("Checking\u2026")
+                scope.launch {
+                    val exitIp = webViews.checkExitIp(
+                        settings,
+                        ProxyPasswordCrypto.decrypt(settings.passwordCipher))
+                    if (exitIp != null) {
+                        webViews.rememberExitIp(acc, exitIp)
+                        checkLabel.text = L10n.tr(
+                            "${detailEff.sourceLabel} \u00b7 Exit IP $exitIp" +
+                                " \u00b7 ${settings.maskedLabel}")
+                    } else {
+                        checkLabel.text = L10n.tr(
+                            "${detailEff.sourceLabel} \u00b7 Exit IP check failed" +
+                                " \u2014 the proxy may be down. Nothing was fetched direct.")
+                    }
+                    checkBtn.isEnabled = true
+                }
+            }
+            col.addView(checkBtn, ui.lp(ui.match))
+            col.addView(ui.spacer(6))
+            col.addView(checkLabel)
+        }
         col.addView(ui.spacer(10))
         col.addView(ui.button("Manage accounts") {
             manageReturn = Screen.AccountDetail(acc.id)
@@ -2169,13 +2420,15 @@ class MainActivity : Activity() {
         col.addView(ui.spacer(16))
         col.addView(healthCard())
         col.addView(ui.spacer(16))
+        col.addView(globalProxyCard())
+        col.addView(ui.spacer(16))
 
         // Encrypted backup (.musebackup, desktop format).
         val encInner = ui.column()
         encInner.addView(ui.label("Encrypted backup", 17f, ui.text, semibold = true))
         encInner.addView(ui.spacer(4))
         encInner.addView(ui.mutedLabel(
-            "Password-protected backup, same format as Mac/Windows. Old Muse Switcher backups import here too. Auto-approve and proxy settings stay on this phone and are not included.", 13f))
+            "Password-protected backup, same format as Mac/Windows. Old Muse Switcher backups import here too. Auto-approve and proxy settings (including the global proxy) stay on this phone and are not included.", 13f))
         encInner.addView(ui.spacer(10))
         val encRow = ui.row()
         encRow.addView(ui.button("Export .musebackup…", primary = true) {
@@ -2243,6 +2496,173 @@ class MainActivity : Activity() {
     }
 
 
+    /**
+     * Settings global proxy (desktop parity): one proxy for every
+     * account without its own; account proxy always wins. Input is
+     * masked, the saved endpoint is shown without credentials, and
+     * Save/Clear apply immediately to affected accounts via
+     * WebViewManager.onGlobalProxyChanged. Local only: never in
+     * backups/exports (GlobalProxyStore).
+     */
+    private fun globalProxyCard(): View {
+        val inner = ui.column()
+        inner.addView(ui.label("Global proxy", 17f, ui.text, semibold = true))
+        inner.addView(ui.spacer(4))
+        inner.addView(ui.mutedLabel(
+            "One proxy for every account that has no proxy of its own. " +
+                "An account's own proxy always wins; with no global proxy, " +
+                "blank accounts stay direct. Saving applies immediately \u2014 " +
+                "open accounts without their own proxy reload through it " +
+                "(login kept), accounts with their own proxy are untouched. " +
+                "A dead global proxy fails closed instead of silently using " +
+                "your real IP. Stored on this phone only: never included " +
+                "in backups or exports.", 13f))
+        inner.addView(ui.spacer(10))
+        val saved = GlobalProxyStore.settings(this)
+        val invalid = GlobalProxyStore.hasInvalidStored(this)
+        val useIt = store.accounts.count { it.proxy?.isActive != true }
+        val keepOwn = store.accounts.count { it.proxy?.isActive == true }
+        inner.addView(ui.label(
+            when {
+                invalid -> "Saved global proxy is invalid \u2014 fix or clear it. " +
+                    "Accounts without their own proxy will not load instead " +
+                    "of using your real IP."
+                saved != null -> "Saved: ${saved.maskedLabel} \u00b7 " +
+                    "$useIt account(s) use it, $keepOwn keep their own proxy"
+                else -> "Not set \u2014 accounts without their own proxy are direct."
+            }, 14f, if (invalid) ui.danger else ui.text, semibold = true))
+        inner.addView(ui.spacer(4))
+        inner.addView(ui.mutedLabel(
+            "Credentials are never shown. Type a new proxy to replace the " +
+                "saved one; leave the box empty to keep it. Supports " +
+                "HTTP / SOCKS5, host:port, or host:port:user:pass. The " +
+                "password is stored encrypted with a key in this phone's " +
+                "keystore.", 12f))
+        inner.addView(ui.spacer(10))
+        val input = ui.passwordInput(
+            if (saved != null) "${saved.maskedLabel} \u2014 type to replace"
+            else "socks5://user:pass@host:port / host:port:user:pass")
+        inner.addView(input)
+        inner.addView(ui.spacer(10))
+        val msgLabel = ui.mutedLabel(globalProxyMessage ?: "", 13f)
+        fun setMsg(message: String) {
+            globalProxyMessage = message
+            msgLabel.text = L10n.tr(message)
+        }
+        val row = ui.row()
+        lateinit var testBtn: Button
+        lateinit var saveBtn: Button
+        testBtn = ui.button("Test") {
+            if (globalProxyBusy) return@button
+            val draft = input.text.toString().trim()
+            var settings: AccountProxySettings? = null
+            var password: String? = null
+            var testingSaved = false
+            if (draft.isNotEmpty()) {
+                val parsed = ProxyLogic.parse(draft)
+                if (parsed == null) {
+                    alert("Proxy address not recognised",
+                        "Use protocol://user:pass@host:port (protocol is http or socks5), " +
+                            "host:port, or host:port:user:pass. Nothing was saved; " +
+                            "the previous global proxy is unchanged.")
+                    return@button
+                }
+                settings = parsed.first; password = parsed.second
+            } else if (saved != null) {
+                settings = saved
+                password = ProxyPasswordCrypto.decrypt(saved.passwordCipher)
+                testingSaved = true
+            } else {
+                setMsg("Type a proxy first, then Test.")
+                return@button
+            }
+            val target = settings ?: return@button
+            globalProxyBusy = true
+            testBtn.isEnabled = false
+            setMsg("Testing\u2026")
+            scope.launch {
+                val result = webViews.testProxy(target, password)
+                val exitIp = webViews.checkExitIp(target, password)
+                if (exitIp != null && testingSaved) {
+                    store.accounts
+                        .filter { it.proxy?.isActive != true }
+                        .forEach { webViews.rememberExitIp(it, exitIp) }
+                }
+                setMsg("Global proxy \u00b7 ${target.maskedLabel} \u00b7 $result" +
+                    if (exitIp != null) " \u00b7 Exit IP $exitIp"
+                    else " \u00b7 Exit IP check failed")
+                globalProxyBusy = false
+                testBtn.isEnabled = true
+            }
+        }
+        row.addView(testBtn, ui.lp(0, weight = 1f, end = 8))
+        saveBtn = ui.button("Save", primary = true) {
+            if (globalProxyBusy) return@button
+            if (engine.isRunning) {
+                alert("Group round running",
+                    "Wait for the group round to finish (or cancel it) before changing " +
+                        "a proxy \u2014 Android's proxy is app-wide while it runs.")
+                return@button
+            }
+            val draft = input.text.toString().trim()
+            if (draft.isEmpty()) {
+                setMsg(
+                    if (GlobalProxyStore.hasStored(this@MainActivity)) {
+                        "Nothing typed \u2014 the saved global proxy is unchanged. " +
+                            "Use Clear to remove it."
+                    } else {
+                        "Type a proxy first, then Save."
+                    })
+                return@button
+            }
+            val parsed = ProxyLogic.parse(draft)
+            if (parsed == null) {
+                alert("Proxy address not recognised",
+                    "Use protocol://user:pass@host:port (protocol is http or socks5), " +
+                        "host:port, or host:port:user:pass. Nothing was saved; " +
+                        "the previous global proxy is unchanged.")
+                return@button
+            }
+            if (!GlobalProxyStore.save(this@MainActivity, parsed.first, parsed.second)) {
+                alert("Could not save",
+                    "The password could not be encrypted with this phone's " +
+                        "keystore, so nothing was changed.")
+                return@button
+            }
+            webViews.onGlobalProxyChanged(store.accounts)
+            globalProxyMessage =
+                "Global proxy saved \u2014 accounts without their own proxy " +
+                    "now use it; the open one reloads through it. Use Test " +
+                    "or Check IP to verify the exit IP."
+            toast(globalProxyMessage!!)
+            show(Screen.Settings)
+        }
+        row.addView(saveBtn, ui.lp(0, weight = 1f,
+            end = if (GlobalProxyStore.hasStored(this)) 8 else 0))
+        if (GlobalProxyStore.hasStored(this)) {
+            row.addView(ui.button("Clear", dangerBtn = true) {
+                if (globalProxyBusy) return@button
+                if (engine.isRunning) {
+                    alert("Group round running",
+                        "Wait for the group round to finish (or cancel it) before changing " +
+                            "a proxy \u2014 Android's proxy is app-wide while it runs.")
+                    return@button
+                }
+                GlobalProxyStore.clear(this@MainActivity)
+                webViews.onGlobalProxyChanged(store.accounts)
+                globalProxyMessage =
+                    "Global proxy cleared \u2014 accounts without their own " +
+                        "proxy are back to direct."
+                toast(globalProxyMessage!!)
+                show(Screen.Settings)
+            }, ui.lp(0, weight = 1f))
+        }
+        inner.addView(row)
+        inner.addView(ui.spacer(8))
+        inner.addView(msgLabel)
+        return ui.cardView(inner)
+    }
+
     private fun healthCard(): View {
         val inner = ui.column()
         inner.addView(ui.label("Health check", 17f, ui.text, semibold = true))
@@ -2269,10 +2689,14 @@ class MainActivity : Activity() {
                         .format(java.util.Date(snap.checkedAt))
                     (if (stale) "Quota stale" else "Quota fresh") + " · " + whenText
                 }
-            val proxy = acc.proxy?.takeIf { it.isActive }?.badgeText ?: "Direct (no proxy)"
+            val proxy = proxyBadgeLine(acc)
+            // Translate per part: the joined two-line string would
+            // not match any L10n template as a whole.
             inner.addView(ui.mutedLabel(
-                if (acc.isMuse) "$login · $quota\n$proxy · Auto-approve: ${acc.autoApproveModeLabel}"
-                else "$login · $quota\n$proxy", 13f))
+                L10n.tr("$login · $quota") + "\n" + L10n.tr(proxy) +
+                    if (acc.isMuse) {
+                        " · " + L10n.tr("Auto-approve: ${acc.autoApproveModeLabel}")
+                    } else "", 13f, translate = false))
         }
         return ui.cardView(inner)
     }
@@ -2318,14 +2742,58 @@ class MainActivity : Activity() {
 
     // ---- Encrypted backup dialogs (.musebackup) ----
 
-    private fun exportEncryptedDialog() {
-        if (store.accounts.isEmpty()) { toast("No accounts to export yet."); return }
+    /**
+     * Dashboard select-mode export: ONLY the selected accounts,
+     * encrypted .musebackup (recommended, passphrase) or plain
+     * JSON (warning shown before the file is written). Both reuse
+     * the all-account formats exactly, so the file imports on every
+     * platform; proxy/auto-approve never travel.
+     */
+    private fun exportSelectedDialog(ids: Set<String>) {
+        val selected = store.accounts.filter { it.id in ids }
+        if (selected.isEmpty()) { toast("No accounts to export yet."); return }
+        lateinit var dialog: AlertDialog
+        val box = ui.column()
+        box.addView(ui.label("Encrypted .musebackup (recommended)", 16f,
+            ui.text, semibold = true))
+        box.addView(ui.spacer(4))
+        box.addView(ui.mutedLabel(
+            "Password-protected backup, same format as Mac/Windows. Auto-approve and proxy settings (including the global proxy) stay on this phone and are not included.", 13f))
+        box.addView(ui.spacer(10))
+        box.addView(ui.button("Export .musebackup…", primary = true) {
+            dialog.dismiss()
+            exportEncryptedDialog(ids)
+        }, ui.lp(ui.match))
+        box.addView(ui.spacer(18))
+        box.addView(ui.label("Plain JSON (not protected)", 16f, ui.text,
+            semibold = true))
+        box.addView(ui.spacer(4))
+        box.addView(ui.mutedLabel(
+            "Warning: this file contains full login sessions — anyone who gets it can open your accounts. Prefer the encrypted backup above.", 13f))
+        box.addView(ui.spacer(10))
+        box.addView(ui.button("Export plain JSON…", dangerBtn = true) {
+            dialog.dismiss()
+            exportBackup(selected)
+        }, ui.lp(ui.match))
+        box.setPadding(ui.dp(20), ui.dp(12), ui.dp(20), ui.dp(4))
+        dialog = AlertDialog.Builder(this)
+            .setTitle(L10n.tr("Export ${selected.size} account(s)"))
+            .setView(box)
+            .setNegativeButton(L10n.tr("Cancel"), null)
+            .create()
+        dialog.show()
+    }
+
+    private fun exportEncryptedDialog(onlyIds: Set<String>? = null) {
+        val targets = if (onlyIds == null) store.accounts
+            else store.accounts.filter { it.id in onlyIds }
+        if (targets.isEmpty()) { toast("No accounts to export yet."); return }
         val password = ui.passwordInput("Backup password")
         val confirmPw = ui.passwordInput("Repeat password")
         val includeGroups = ui.check("Include group chats", true)
         val box = ui.column(
             ui.mutedLabel(
-                "Password-protected backup, same format as Mac/Windows. Auto-approve and proxy settings stay on this phone and are not included.", 13f),
+                "Password-protected backup, same format as Mac/Windows. Auto-approve and proxy settings (including the global proxy) stay on this phone and are not included.", 13f),
             ui.spacer(10), password, ui.spacer(10), confirmPw,
             ui.spacer(6), includeGroups)
         box.setPadding(ui.dp(20), ui.dp(12), ui.dp(20), ui.dp(4))
@@ -2338,17 +2806,24 @@ class MainActivity : Activity() {
                     toast("Passwords do not match.")
                     return@setPositiveButton
                 }
-                exportEncryptedBackup(pass, includeGroups.isChecked)
+                exportEncryptedBackup(pass, includeGroups.isChecked, onlyIds)
             }.show()
     }
 
-    private fun exportEncryptedBackup(password: String, includeGroups: Boolean) {
+    private fun exportEncryptedBackup(
+        password: String, includeGroups: Boolean,
+        onlyIds: Set<String>? = null
+    ) {
         var live = 0
-        for (acc in store.accounts) if (webViews.syncMirror(acc.id)) live++
+        for (acc in store.accounts) {
+            if (onlyIds != null && acc.id !in onlyIds) continue
+            if (webViews.syncMirror(acc.id)) live++
+        }
         toast("Working…")
         scope.launch {
             try {
-                val payload = EncryptedBackup.buildPayload(store, includeGroups)
+                val payload = EncryptedBackup.buildPayload(
+                    store, includeGroups, onlyIds)
                 // PBKDF2 150k off the main thread.
                 val text = withContext(Dispatchers.Default) {
                     EncryptedBackup.encrypt(payload, password)
@@ -2374,7 +2849,7 @@ class MainActivity : Activity() {
         val password = ui.passwordInput("Backup password")
         val box = ui.column(
             ui.mutedLabel(
-                "Enter the backup password. Accounts already on this phone (same name or email) are skipped; auto-approve and proxy stay as set on this phone.", 13f),
+                "Enter the backup password. Accounts already on this phone (same name or email) are skipped; auto-approve and proxy (including the global proxy) stay as set on this phone.", 13f),
             ui.spacer(10), password)
         box.setPadding(ui.dp(20), ui.dp(12), ui.dp(20), ui.dp(4))
         AlertDialog.Builder(this).setTitle(L10n.tr("Import encrypted backup"))
@@ -2992,7 +3467,7 @@ class MainActivity : Activity() {
         }
         if (skipped > 0) {
             toast("$skipped account(s) skipped: open the account to refresh its quota " +
-                "through its own proxy.")
+                "through its effective proxy.")
         }
         if (screen == Screen.Dashboard || screen == Screen.Monitor) show(screen)
     }
@@ -3041,12 +3516,10 @@ class MainActivity : Activity() {
         col.addView(bar, LinearLayout.LayoutParams(ui.match, ui.wrap))
         // Current host, always visible: a contained sign-in may be on an
         // IdP host inside this view, and the user must see which one.
-        val routeText = acc.proxy?.takeIf { it.isActive }?.let {
-            " \u00b7 proxy ${it.type.label} ${it.host}:${it.port}"
-        } ?: " \u00b7 direct"
+        val routeText = proxyRouteSuffix(acc)
         val hostLabel = ui.mutedLabel(
             (view.url?.let { Uri.parse(it).host } ?: acc.homeHost) +
-                " · " + acc.serviceLabel + routeText, 11f,
+                " · " + acc.serviceLabel + L10n.tr(routeText), 11f,
             translate = false)
         hostLabel.setPadding(ui.dp(12), ui.dp(2), ui.dp(12), ui.dp(4))
         hostLabel.setBackgroundColor(ui.card)
@@ -3143,9 +3616,10 @@ class MainActivity : Activity() {
             val parsed = ProxyLogic.parse(text)
             if (parsed == null) {
                 alert("Proxy address not recognised",
-                    "Use protocol://user:pass@host:port (protocol is http or socks5) " +
-                        "or host:port:user:pass \u2014 or clear the field to use your " +
-                        "normal connection. The proxy tutorial shows examples.")
+                    "Use protocol://user:pass@host:port (protocol is http or socks5), " +
+                        "host:port, or host:port:user:pass \u2014 or clear the field " +
+                        "to use the global proxy from Settings (direct when none " +
+                        "is set). The proxy tutorial shows examples.")
                 return null
             }
             return parsed.first to parsed.second
@@ -3203,9 +3677,25 @@ class MainActivity : Activity() {
         col.addView(nameInput); col.addView(ui.spacer(10)); col.addView(emailInput)
         col.addView(ui.spacer(10)); col.addView(proxyInput)
         col.addView(ui.spacer(6))
+        val addGlobal = GlobalProxyStore.settings(this)
         col.addView(ui.mutedLabel(
-            "Optional dedicated proxy for this account only. Leave empty for your normal " +
-                "connection. Never use a free proxy for a logged-in account.", 12f))
+            when {
+                GlobalProxyStore.hasInvalidStored(this) ->
+                    "Optional proxy for this account only \u2014 it wins over the " +
+                        "global proxy. The saved global proxy in Settings is " +
+                        "invalid, so leaving this blank will not load instead " +
+                        "of using your real IP. Never use a free proxy for a " +
+                        "logged-in account."
+                addGlobal != null ->
+                    "Optional proxy for this account only \u2014 it wins over the " +
+                        "global proxy. Leave blank to use the global proxy " +
+                        "(${addGlobal.maskedLabel}) from Settings. Never use a " +
+                        "free proxy for a logged-in account."
+                else ->
+                    "Optional dedicated proxy for this account only. Leave empty " +
+                        "for your normal connection (no global proxy is set in " +
+                        "Settings). Never use a free proxy for a logged-in account."
+            }, 12f))
         col.addView(ui.spacer(6))
         col.addView(ui.button("How do I get a proxy?") {
             proxyTutorialReturn = Screen.AddAccount
@@ -3337,8 +3827,14 @@ class MainActivity : Activity() {
             val nameCol = ui.column()
             nameCol.addView(ui.label("  ${acc.name}", 16f, ui.text, true, translate = false))
             nameCol.addView(accountBadges(acc), ui.lp(ui.wrap, start = 6, top = 3))
-            acc.proxy?.let { proxy ->
-                nameCol.addView(ui.badge(proxy.badgeText, proxy.enabled), ui.lp(ui.wrap, start = 6, top = 3))
+            val manageEff = effectiveProxy(acc)
+            if (manageEff.isActive || manageEff.invalidGlobal) {
+                nameCol.addView(ui.badge(proxyBadgeLine(acc), manageEff.isActive),
+                    ui.lp(ui.wrap, start = 6, top = 3))
+            }
+            acc.proxy?.takeIf { !it.enabled }?.let { proxy ->
+                nameCol.addView(ui.badge(proxy.badgeText, false),
+                    ui.lp(ui.wrap, start = 6, top = 3))
             }
             r.addView(nameCol, ui.lp(0, weight = 1f))
             r.addView(ui.button("↑") { moveAccount(index, -1) }, ui.lp(ui.wrap, end = 6))
@@ -3458,16 +3954,20 @@ class MainActivity : Activity() {
             }.show()
     }
 
-    private fun deleteAccounts(ids: Set<String>) {
+    private fun deleteAccounts(
+        ids: Set<String>, returnTo: Screen = Screen.Manage
+    ) {
         for (id in ids) webViews.purgeAccount(id)
         webViews.quota.forget(ids)
         store.accounts.removeAll { it.id in ids }
         // Group members are left in place on purpose, like iOS: the engine
         // skips accounts that no longer exist and transcripts keep names.
         manageSelected.removeAll(ids)
+        dashboardSelected.removeAll(ids)
+        if (store.accounts.isEmpty()) dashboardSelectMode = false
         store.saveAccounts()
         toast("Deleted. Profile data finishes clearing at next app start.")
-        show(Screen.Manage)
+        show(returnTo)
     }
 
     // ---- Dedicated proxy (per account; Android route is process-wide) ----
@@ -3486,6 +3986,24 @@ class MainActivity : Activity() {
                 (if (acc.isMuse) ", quota and group chats too" else "") +
                 ". If the proxy is down, this account will not load " +
                 "instead of silently using your real IP."))
+        col.addView(ui.spacer(8))
+        val editorGlobal = GlobalProxyStore.settings(this)
+        col.addView(ui.mutedLabel(
+            when {
+                GlobalProxyStore.hasInvalidStored(this) ->
+                    "Blank or off uses the global proxy from Settings \u2014 but " +
+                        "the saved global proxy is invalid, so this account " +
+                        "will not load until you fix or clear it there. A " +
+                        "proxy saved here wins over the global one."
+                editorGlobal != null ->
+                    "Blank or off uses the global proxy (${editorGlobal.maskedLabel}) " +
+                        "from Settings. A proxy saved here wins over the " +
+                        "global one for this account only."
+                else ->
+                    "Blank or off means direct: no global proxy is set in " +
+                        "Settings. A proxy saved here applies to this " +
+                        "account only."
+            }, 13f))
         col.addView(ui.spacer(8))
         col.addView(ui.cardView(ui.mutedLabel(
             "Honest Android limit: Android applies one proxy to the whole app at a time, " +
@@ -3637,13 +4155,56 @@ class MainActivity : Activity() {
             val settings = checked.first ?: return@button
             testLabel.text = L10n.tr("Testing\u2026")
             scope.launch {
-                var message = webViews.testProxy(settings, checked.second, acc.homeUrl)
+                val result = webViews.testProxy(settings, checked.second, acc.homeUrl)
+                val exitIp = webViews.checkExitIp(settings, checked.second)
+                if (exitIp != null &&
+                    settings.effectiveKey == webViews.effectiveProxyKey(acc)) {
+                    webViews.rememberExitIp(acc, exitIp)
+                }
+                var message = "Account proxy \u00b7 $result" +
+                    if (exitIp != null) " \u00b7 Exit IP $exitIp"
+                    else " \u00b7 Exit IP check failed"
                 if (!webViews.proxySupported()) {
-                    message += L10n.tr(
+                    message +=
                         "\nWarning: this device's WebView does not support proxy " +
-                            "override, so the account page cannot use any proxy here.")
+                            "override, so the account page cannot use any proxy here."
                 }
                 testLabel.text = L10n.tr(message)
+            }
+        }, ui.lp(ui.match))
+        col.addView(ui.spacer(8))
+        col.addView(ui.button("Check IP") {
+            // Blank fields check the effective route: the global
+            // proxy when one is set, named as such. Filled fields
+            // check this account's proxy as typed.
+            val blank = hostInput.text.toString().trim().isEmpty() &&
+                portInput.text.toString().trim().isEmpty()
+            var settings: AccountProxySettings? = null
+            var password: String? = null
+            var sourceLabel = "Account proxy"
+            if (blank && editorGlobal != null) {
+                settings = editorGlobal
+                password = ProxyPasswordCrypto.decrypt(editorGlobal.passwordCipher)
+                sourceLabel = "Global proxy"
+            } else {
+                val checked = validated(forTest = true) ?: return@button
+                settings = checked.first; password = checked.second
+            }
+            val target = settings ?: return@button
+            testLabel.text = L10n.tr("Checking\u2026")
+            scope.launch {
+                val exitIp = webViews.checkExitIp(target, password)
+                if (exitIp != null &&
+                    target.effectiveKey == webViews.effectiveProxyKey(acc)) {
+                    webViews.rememberExitIp(acc, exitIp)
+                }
+                testLabel.text = L10n.tr(
+                    if (exitIp != null) {
+                        "$sourceLabel \u00b7 Exit IP $exitIp \u00b7 ${target.maskedLabel}"
+                    } else {
+                        "$sourceLabel \u00b7 Exit IP check failed \u2014 the proxy " +
+                            "may be down. Nothing was fetched direct."
+                    })
             }
         }, ui.lp(ui.match))
         col.addView(ui.spacer(8))
@@ -3701,12 +4262,17 @@ class MainActivity : Activity() {
             store.saveAccounts()
             webViews.onProxySaved(acc)
             toast(
-                if (settings?.enabled == true) {
-                    "Proxy saved. The account reloads under it next time it opens."
-                } else if (settings != null) {
-                    "Proxy saved but off. The account uses your normal connection."
-                } else {
-                    "Proxy removed. The account uses your normal connection."
+                when {
+                    settings?.enabled == true ->
+                        "Proxy saved. The account reloads under it next time it opens."
+                    editorGlobal != null && settings != null ->
+                        "Proxy saved but off. This account uses the global proxy from Settings."
+                    editorGlobal != null ->
+                        "Proxy removed. This account uses the global proxy from Settings."
+                    settings != null ->
+                        "Proxy saved but off. The account uses your normal connection."
+                    else ->
+                        "Proxy removed. The account uses your normal connection."
                 })
             show(proxyReturn)
         }
@@ -3721,13 +4287,21 @@ class MainActivity : Activity() {
                     return@button
                 }
                 confirm("Remove this account's proxy?",
-                    "The saved password is deleted too, and the account goes back to " +
-                        "your normal connection.",
+                    if (editorGlobal != null) {
+                        "The saved password is deleted too, and the account goes " +
+                            "back to the global proxy from Settings."
+                    } else {
+                        "The saved password is deleted too, and the account goes " +
+                            "back to your normal connection."
+                    },
                     "Remove") {
                     acc.proxy = null
                     store.saveAccounts()
                     webViews.onProxySaved(acc)
-                    toast("Proxy removed.")
+                    toast(
+                        if (editorGlobal != null) {
+                            "Proxy removed. This account uses the global proxy from Settings."
+                        } else "Proxy removed.")
                     show(proxyReturn)
                 }
             }, ui.lp(ui.match))
@@ -3744,11 +4318,13 @@ class MainActivity : Activity() {
 
     // ---- Backup / files ----
 
-    private fun exportBackup() {
-        if (store.accounts.isEmpty()) { toast("No accounts to export yet."); return }
+    /** Plain JSON export; [accounts] defaults to all (Settings),
+     *  select mode passes only the selected accounts. */
+    private fun exportBackup(accounts: List<MuseAccount> = store.accounts) {
+        if (accounts.isEmpty()) { toast("No accounts to export yet."); return }
         var live = 0
-        for (acc in store.accounts) if (webViews.syncMirror(acc.id)) live++
-        pendingExport = CookieLogic.exportBackup(store.accounts)
+        for (acc in accounts) if (webViews.syncMirror(acc.id)) live++
+        pendingExport = CookieLogic.exportBackup(accounts)
         val stamp = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
         pendingExportName = "switchshelf-cookies-$stamp.json"
         pendingExportMime = "application/json"

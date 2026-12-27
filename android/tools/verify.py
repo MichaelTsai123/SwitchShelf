@@ -34,12 +34,12 @@ check("manifest: launcher MainActivity, no backup", ".MainActivity" in man and '
 gradle = (ROOT/"app/build.gradle.kts").read_text()
 check("universal APK: no abiFilters / ndk / splits",
       not re.search(r"abiFilters|ndk\s*\{|splits\s*\{", gradle))
-_vn = re.search(r'versionName = "([0-9]+\.[0-9]+\.[0-9]+)"', gradle)
-_vc = re.search(r"versionCode = ([0-9]+)", gradle)
-_pkg = json.loads((ROOT.parent/"package.json").read_text()) if (ROOT.parent/"package.json").exists() else {}
-check("SwitchShelf version matches package.json, versionCode >= 1, min26 target35",
-      bool(_vn) and bool(_vc) and int(_vc.group(1)) >= 1
-      and _vn.group(1) == _pkg.get("version")
+_pkg_version = json.loads((ROOT.parent/"package.json").read_text())["version"]
+_vn = re.search(r'versionName = "([^"]+)"', gradle)
+_vc = re.search(r"versionCode = (\d+)", gradle)
+check("SwitchShelf version matches package.json, min26 target35",
+      bool(_vn) and _vn.group(1) == _pkg_version
+      and bool(_vc) and int(_vc.group(1)) >= 1
       and all(s in gradle for s in ("minSdk = 26","targetSdk = 35","compileSdk = 35")))
 check("applicationId switchshelf, label SwitchShelf, namespace kept",
       'applicationId = "com.fallahibagaskara.switchshelf"' in gradle
@@ -353,6 +353,12 @@ def parse_proxy(text):
         return typ, host, port, user, pw
     if "@" in text:
         return parse_proxy("http://" + text)
+    if text.count(":") == 1:
+        host, port_s = text.rsplit(":", 1)
+        if not port_s.isdigit(): return None
+        port = int(port_s)
+        if not valid_host(host) or not (1 <= port <= 65535): return None
+        return "http", host, port, None, None
     parts = text.split(":", 3)
     if len(parts) == 4 and parts[1].isdigit() and parts[2] and parts[3]:
         host, port = parts[0], int(parts[1])
@@ -366,6 +372,8 @@ for raw, want in [
     ("gate.example.com:8080:user:pass", ("http","gate.example.com",8080,"user","pass")),
     ("gate.example.com:8080:user:pa:ss", ("http","gate.example.com",8080,"user","pa:ss")),
     ("user:pass@203.0.113.10:3128", ("http","203.0.113.10",3128,"user","pass")),
+    ("gate.example.com:8080", ("http","gate.example.com",8080,None,None)),
+    ("gate.example.com:99999", None),
     ("https://user:pass@gate.example.com:443", None),
     ("http://gate.example.com", None),
     ("http://gate.example.com:99999", None),
@@ -506,7 +514,7 @@ check("akun: header Online + refresh, Semua/Aktif chips, update chip",
 check("akun: big colour swipe card, badges, two quota rows, indicator",
       all(x in main_kt for x in (
           "ui.colorCard(inner, acc.colorHex)",
-          '"✓ AUTO-APPROVE · ${acc.autoApproveModeLabel}"', '"◎ PROXY"',
+          '"✓ AUTO-APPROVE · ${acc.autoApproveModeLabel}"', '"◎ ACCOUNT PROXY"', '"◎ GLOBAL PROXY"',
           "quotaRowsOnColor(acc, darkText)",
           "refreshIndicator()", "advanceDeck(step)",
           "setOnLongClickListener { show(Screen.AccountDetail(acc.id)); true }")))
@@ -807,6 +815,78 @@ check("rebrand: no old repo/update identity in Kotlin",
       "fallahibagaskara/muse-switcher" not in src
       and "fallahibagaskara/switchshelf" in src
       and '"SwitchShelf"' in main_kt)
+
+
+# ---------- global proxy (Settings, account wins, local only) ----------
+def effective_proxy(own_active, global_active, global_invalid=False):
+    if own_active: return ("account", own_active)
+    if global_invalid: return ("invalid-global", None)
+    if global_active: return ("global", global_active)
+    return (None, None)
+for own, glob, invalid, want in [
+    ("own", "glob", False, ("account", "own")),
+    (None, "glob", False, ("global", "glob")),
+    (None, None, False, (None, None)),
+    ("own", None, True, ("account", "own")),
+    (None, None, True, ("invalid-global", None)),
+]:
+    check(f"global proxy resolution own={own} global={glob} invalid={invalid}",
+          effective_proxy(own, glob, invalid) == want)
+check("global proxy: store keys, masked URL only, password cipher separate",
+      all(x in models_kt for x in (
+          'private const val KEY_URL = "globalProxyUrl"',
+          '"globalProxyUsername"', '"globalProxyPasswordCipher"',
+          "putString(KEY_URL, settings.maskedLabel)",
+          "ProxyPasswordCrypto.encrypt(password)",
+          "object GlobalProxyStore", "object ProxyResolution",
+          "enum class ProxySource", "invalidGlobal")))
+check("global proxy: never in backups/exports (builders never read it)",
+      "globalProxy" not in enc_kt and "globalProxy" not in cookie_logic
+      and "GlobalProxyStore" not in enc_kt
+      and "GlobalProxyStore" not in cookie_logic)
+check("global proxy: effective route in WebViews, invalid fails closed",
+      all(x in _webviews_kt for x in (
+          "fun effectiveProxy(account: MuseAccount): EffectiveProxy",
+          "GlobalProxyStore.effective(context, account)",
+          "effective.invalidGlobal", "decision=global-proxy-invalid",
+          "fun onGlobalProxyChanged(accounts: List<MuseAccount>)",
+          "loadedProxyKey.remove(acc.id)",
+          "suspend fun checkExitIp(",
+          "https://api.ipify.org?format=json",
+          "via the global proxy"))
+      and "addDirect" not in _webviews_kt)
+check("global proxy: settings card input+Test+Save/Clear masked, EN source",
+      all(x in main_kt for x in (
+          "private fun globalProxyCard(): View",
+          "col.addView(globalProxyCard())",
+          'ui.label("Global proxy"', "ui.passwordInput(",
+          'ui.button("Test")', 'ui.button("Save", primary = true)',
+          'ui.button("Clear", dangerBtn = true)',
+          "GlobalProxyStore.save(this@MainActivity",
+          "GlobalProxyStore.clear(this@MainActivity)",
+          "webViews.onGlobalProxyChanged(store.accounts)",
+          "account(s) use it", "keep their own proxy")))
+check("global proxy: badge/health/monitor/detail name the source + exit IP",
+      all(x in main_kt for x in (
+          "private fun proxyBadgeLine(acc: MuseAccount)",
+          "proxyBadgeLine(acc)", '"Check IP"',
+          "webViews.checkExitIp(", "webViews.rememberExitIp(acc, exitIp)",
+          "Exit IP $exitIp"))
+      and main_kt.count("proxyBadgeLine(acc)") >= 3)
+check("global proxy: account editor + add-account hint blank uses global",
+      all(x in main_kt for x in (
+          "Blank or off uses the global proxy",
+          "Leave blank to use the global proxy",
+          "wins over the global one",
+          "This account uses the global proxy from Settings")))
+check("global proxy: background auto-approve skips effective proxy",
+      "GlobalProxyStore.effective(this, it)" in _service_kt)
+check("global proxy: EN/ID wording in L10n dictionary + templates",
+      all(x in ui_kt for x in (
+          '"Global proxy" to "Proxy global"',
+          '"Check IP" to "Cek IP"',
+          "Proxy global tersimpan", "Proxy global dihapus",
+          "Kosong atau mati berarti memakai proxy global")))
 
 print(f"\n{len(fails)} failure(s)")
 sys.exit(1 if fails else 0)

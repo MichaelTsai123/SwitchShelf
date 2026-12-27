@@ -51,6 +51,48 @@ test("buildRedactedDiagnostics redacts errors and proxy creds", () => {
   assert.ok(!JSON.stringify(diag).includes("bob:pw"));
 });
 
+test("buildRedactedDiagnostics reports global proxy shape/source, never credentials", () => {
+  const snapshot = {
+    accounts: [
+      { id: "a1", proxyUrl: null },
+      { id: "a2", proxyUrl: "http://own:pw2@own.example:7890" },
+      { id: "a3", proxyUrl: null },
+    ],
+    accountErrors: [],
+    settings: {
+      theme: "system",
+      globalProxyUrl: "socks5://alice:secret@global.example:1080",
+      isolateSameProxyKeepAlive: false,
+      sameProxyWarmLimit: 2,
+      silentSyncIntervalMins: 15,
+      autoApprove: false,
+      webdav: { url: "" },
+      relay: { enabled: false, relayUrl: "" },
+    },
+    warmAccountIds: [],
+    groupChats: [],
+    skills: [],
+    plugins: [],
+    updateState: { currentVersion: "0.1.2" },
+  } as never;
+  const diag = buildRedactedDiagnostics({
+    snapshot,
+    display: { platform: "darwin" },
+    recentErrors: [],
+    nowMs: 1_700_000_000_000,
+  });
+  const text = JSON.stringify(diag);
+  assert.ok(!text.includes("secret"));
+  assert.ok(!text.includes("alice"));
+  assert.ok(!text.includes("pw2"));
+  assert.equal(diag.settings?.globalProxy.configured, true);
+  assert.equal(diag.settings?.globalProxy.hasAuth, true);
+  assert.equal(diag.accounts[0].proxySource, "global");
+  assert.equal(diag.accounts[0].effectiveProxy.configured, true);
+  assert.equal(diag.accounts[1].proxySource, "account");
+  assert.equal(diag.accounts[2].proxySource, "global");
+});
+
 test("buildQuotaHoverTooltip includes used/remaining percent and reset countdown", () => {
   const now = Date.parse("2026-12-19T12:00:00Z");
   const acc: MuseAccountRecord = {

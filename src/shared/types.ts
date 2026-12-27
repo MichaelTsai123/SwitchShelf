@@ -119,6 +119,9 @@ export interface AccountBotState {
 export interface AccountProxyState {
   accountId: string;
   state: "saved" | "applying" | "on" | "active" | "mismatch" | "error";
+  /** Which proxy is in effect: the account's own, or the desktop
+   * global proxy it inherits because its own proxy is blank. */
+  source?: "account" | "global";
   label: string;
   exitIp?: string | null;
   message?: string | null;
@@ -127,6 +130,7 @@ export interface AccountProxyState {
 export interface ProxyExitResult {
   ok: boolean;
   state: "active" | "mismatch" | "error" | "off";
+  source?: "account" | "global" | null;
   label: string;
   exitIp: string | null;
   expectedIp: string | null;
@@ -406,6 +410,12 @@ export interface AppSettings {
   webdav: WebDavConfig;
   autoCheckUpdates?: boolean;
   relay?: RelayConfig;
+  /** Desktop-only global proxy (macOS/Windows/Linux). Accounts with
+   * their own proxy keep it (account wins); accounts with a blank
+   * proxy inherit this one; blank here = direct/system as before.
+   * Local to this device only: excluded from every backup, sync and
+   * export payload (BackupPayload carries no settings at all). */
+  globalProxyUrl?: string | null;
 }
 
 export type UpdateStatusKind =

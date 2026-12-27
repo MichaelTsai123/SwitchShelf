@@ -236,10 +236,22 @@ data class AccountProxySettings(
         get() = if (!isActive) "direct"
         else "${type.raw}://${host.lowercase(Locale.ROOT)}:$port|${username ?: ""}"
 
-    /** Card indicator, desktop badge wording; never credentials. */
+    /** Endpoint safe to show anywhere: scheme://host:port, never credentials. */
+    val maskedLabel: String
+        get() {
+            val h = if (host.contains(':')) "[$host]" else host
+            return "${type.raw}://$h:$port"
+        }
+
+    /** Card indicator with its source named; never credentials. */
+    fun badgeTextFor(source: ProxySource): String =
+        (if (source == ProxySource.GLOBAL) "Global proxy" else "Account proxy") +
+            " \u00b7 ${type.label} $host:$port"
+
+    /** This account's own saved proxy (detail/manage rows). */
     val badgeText: String
-        get() = if (enabled) "Dedicated proxy \u00b7 ${type.label} $host:$port"
-        else "Proxy off \u00b7 ${type.label} $host:$port"
+        get() = if (enabled) badgeTextFor(ProxySource.ACCOUNT)
+        else "Account proxy off \u00b7 ${type.label} $host:$port"
 
     fun toJson(): JSONObject {
         val o = JSONObject()
@@ -346,6 +358,14 @@ object ProxyLogic {
             return settings to password
         }
         if (text.contains('@')) return parse("http://$text")
+        // host:port with no auth (desktop normalizeProxyInput parity).
+        if (text.count { it == ':' } == 1) {
+            val hostPort = splitHostPort(text) ?: return null
+            val settings = AccountProxySettings(
+                true, ProxyType.HTTP, hostPort.first, hostPort.second)
+            if (settings.validationError() != null) return null
+            return settings to null
+        }
         val parts = text.split(":", limit = 4)
         if (parts.size == 4) {
             val port = parts[1].toIntOrNull() ?: return null
@@ -444,6 +464,145 @@ object ProxyPasswordCrypto {
         } catch (e: Exception) {
             null
         }
+    }
+}
+
+/** Where an account's effective proxy came from. */
+enum class ProxySource { ACCOUNT, GLOBAL }
+
+/**
+ * The proxy an account actually uses: its own active proxy if set,
+ * else the Settings global proxy if set, else none (direct).
+ * [invalidGlobal] is a stored global proxy that no longer parses:
+ * it must fail closed, never silently fall back to direct/real IP.
+ */
+data class EffectiveProxy(
+    val settings: AccountProxySettings? = null,
+    val source: ProxySource? = null,
+    val invalidGlobal: Boolean = false
+) {
+    val isActive: Boolean get() = settings?.isActive == true
+
+    /** Route identity for change detection / route grouping. */
+    val key: String
+        get() = settings?.effectiveKey
+            ?: if (invalidGlobal) "global-invalid" else "direct"
+
+    val sourceLabel: String
+        get() = if (source == ProxySource.GLOBAL) "Global proxy" else "Account proxy"
+
+    /** Badge/health wording with the source named; never credentials. */
+    fun badgeText(exitIp: String? = null): String {
+        val current = settings
+        return when {
+            invalidGlobal ->
+                "Global proxy invalid \u2014 fix or clear it in Settings"
+            current == null -> "Direct (no proxy)"
+            else -> current.badgeTextFor(source ?: ProxySource.ACCOUNT) +
+                (exitIp?.let { " \u00b7 Exit IP $it" } ?: "")
+        }
+    }
+}
+
+/** Pure effective-proxy resolution (account wins over global). */
+object ProxyResolution {
+    fun effective(
+        accountProxy: AccountProxySettings?,
+        globalProxy: AccountProxySettings?,
+        globalInvalid: Boolean = false
+    ): EffectiveProxy {
+        accountProxy?.takeIf { it.isActive }?.let {
+            return EffectiveProxy(it, ProxySource.ACCOUNT)
+        }
+        if (globalInvalid) {
+            return EffectiveProxy(null, ProxySource.GLOBAL, invalidGlobal = true)
+        }
+        globalProxy?.takeIf { it.isActive }?.let {
+            return EffectiveProxy(it, ProxySource.GLOBAL)
+        }
+        return EffectiveProxy()
+    }
+}
+
+/**
+ * Settings global proxy, local to this phone only: never in the
+ * plain cookie backup, the encrypted backup, or any export (both
+ * backup builders write account fields by hand and never read
+ * these prefs; import ignores proxy fields entirely).
+ *
+ * Stored in the same "app_settings" prefs as language/appearance:
+ * "globalProxyUrl" holds only scheme://host:port (no credentials
+ * at all), the username sits beside it, and the password is the
+ * KeyStore-encrypted cipher, exactly like an account proxy.
+ */
+object GlobalProxyStore {
+    private const val PREFS = "app_settings"
+    private const val KEY_URL = "globalProxyUrl"
+    private const val KEY_USERNAME = "globalProxyUsername"
+    private const val KEY_PASSWORD_CIPHER = "globalProxyPasswordCipher"
+
+    private fun prefs(context: Context) =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    /** Stored scheme://host:port (masked by construction), or null. */
+    fun globalProxyUrl(context: Context): String? =
+        prefs(context).getString(KEY_URL, null)?.trim()?.ifEmpty { null }
+
+    fun hasStored(context: Context): Boolean = globalProxyUrl(context) != null
+
+    /** Parsed global proxy, or null when unset or unusable. */
+    fun settings(context: Context): AccountProxySettings? {
+        val url = globalProxyUrl(context) ?: return null
+        val parsed = ProxyLogic.parse(url)?.first ?: return null
+        val username = prefs(context).getString(KEY_USERNAME, null)
+            ?.trim()?.ifEmpty { null }
+        val cipher = prefs(context).getString(KEY_PASSWORD_CIPHER, null)
+            ?.ifEmpty { null }
+        // Half an auth pair is unusable: fail closed via invalid.
+        if ((username == null) != (cipher == null)) return null
+        parsed.username = username
+        parsed.passwordCipher = cipher
+        return parsed.takeIf { it.isActive }
+    }
+
+    /** A global proxy is stored but does not parse/validate. */
+    fun hasInvalidStored(context: Context): Boolean =
+        hasStored(context) && settings(context) == null
+
+    fun effective(context: Context, account: MuseAccount): EffectiveProxy =
+        ProxyResolution.effective(
+            account.proxy, settings(context), hasInvalidStored(context))
+
+    /**
+     * Saves [settings] + plain [password] (encrypted here, never
+     * stored plain). False when the password cannot be encrypted,
+     * in which case nothing is changed.
+     */
+    fun save(
+        context: Context, settings: AccountProxySettings, password: String?
+    ): Boolean {
+        val cipher = if (!settings.username.isNullOrEmpty()) {
+            if (password.isNullOrEmpty()) return false
+            ProxyPasswordCrypto.encrypt(password) ?: return false
+        } else null
+        prefs(context).edit()
+            .putString(KEY_URL, settings.maskedLabel)
+            .apply {
+                if (settings.username.isNullOrEmpty()) {
+                    remove(KEY_USERNAME); remove(KEY_PASSWORD_CIPHER)
+                } else {
+                    putString(KEY_USERNAME, settings.username)
+                    putString(KEY_PASSWORD_CIPHER, cipher)
+                }
+            }
+            .apply()
+        return true
+    }
+
+    fun clear(context: Context) {
+        prefs(context).edit()
+            .remove(KEY_URL).remove(KEY_USERNAME)
+            .remove(KEY_PASSWORD_CIPHER).apply()
     }
 }
 

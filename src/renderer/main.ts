@@ -2,6 +2,7 @@ import qrcode from "qrcode-generator";
 import {
   COMMON_TIMEZONE_PRESETS,
   LOCAL_PROXY_PRESETS,
+  effectiveProxy,
   maskProxyUrl,
   normalizeProxyInput,
 } from "../shared/account-network";
@@ -101,6 +102,11 @@ let toastTimer: number | null = null;
 let sidebarCollapsed = false;
 let accountSearch = "";
 let selectedAccountTag = "";
+// Shared account multi-select (Dashboard cards + sidebar cards use the
+// same mode/set, so toggling in one place reflects in the other).
+let accountSelectMode = false;
+const selectedAccountIds = new Set<string>();
+let accountSelectBusy = false;
 let skillsTab: "skills" | "plugins" | "sync_hub" = "skills";
 let skillSearch = "";
 let languagePref: LanguageMode = loadLanguagePref();
@@ -135,6 +141,9 @@ function isSplitViewActive(): boolean {
 
 async function openSplitView(preferredSecondaryId?: string): Promise<void> {
   if (!snapshot) return;
+  // Split view collapses the sidebar; leave multi-select behind.
+  accountSelectMode = false;
+  selectedAccountIds.clear();
   if (miniMode) {
     showToast(bi("请先退出迷你模式再开启分屏", "Exit Mini Mode to use Split View"), false);
     return;
@@ -328,6 +337,13 @@ function bi(_zh: string, en: string): string {
   // Chinese source text kept only so call sites stay untouched — it is
   // never shown.
   return en;
+}
+
+/** Explicit EN/ID string for the select/export/delete UI. Rendered
+ * inside data-no-i18n containers so the DOM translation pass leaves
+ * the already-localized text untouched. */
+function selText(en: string, id: string): string {
+  return resolveLang(languagePref) === "id-ID" ? id : en;
 }
 
 /** Topbar / command-palette language cycle: EN -> ID -> EN. */
@@ -748,6 +764,17 @@ type ModalState =
       error: string;
     }
   | {
+      kind: "select_export";
+      format: "encrypted" | "plain";
+      passphrase: string;
+      confirmPassphrase: string;
+      error: string;
+      busy: boolean;
+    }
+  | {
+      kind: "select_delete";
+    }
+  | {
       kind: "relay";
       tab: "lan" | "remote";
       selectedLanIdx: number;
@@ -935,43 +962,53 @@ function maskedProxyLabel(proxyUrl: string): string {
  * falls back to the real IP). Label is host:port, never credentials.
  */
 function proxyBadgeHtml(acc: MuseAccountRecord): string {
-  if (!acc.proxyUrl) return "";
-  const label = maskedProxyLabel(acc.proxyUrl);
+  const eff = effectiveProxy(acc.proxyUrl, snapshot?.settings?.globalProxyUrl);
+  if (!eff) return "";
+  const label = maskedProxyLabel(eff.url);
+  const src = selText(
+    eff.source === "global" ? "Global proxy" : "Account proxy",
+    eff.source === "global" ? "Proxy global" : "Proxy akun"
+  );
   const st = (snapshot?.proxyStates || []).find((s) => s.accountId === acc.id);
-  const state = st && st.label === label
+  const state = st && st.label === label && (st.source ?? eff.source) === eff.source
     ? st.state
     : snapshot?.warmAccountIds.includes(acc.id) ? "on" : "saved";
   const exit = st?.exitIp ? ` · exit ${st.exitIp}` : "";
+  const fixHint = eff.source === "global"
+    ? selText("Fix or clear it in Settings → Global proxy.", "Perbaiki atau hapus di Pengaturan → Proxy global.")
+    : selText("Fix it in Configure.", "Perbaiki di Konfigurasi akun.");
   const byState: Record<string, { cls: string; text: string; title: string }> = {
     saved: {
       cls: "muted",
-      text: `Proxy saved · ${label}`,
-      title: "Set for this account; it applies as soon as the account opens. Saving a proxy applies immediately — no app restart.",
+      text: `${src} ${selText("saved", "tersimpan")} · ${label}`,
+      title: eff.source === "global"
+        ? selText("This account has no proxy of its own, so it uses the global proxy from Settings. It applies as soon as the account opens.", "Akun ini tidak punya proxy sendiri, jadi memakai proxy global dari Pengaturan. Berlaku begitu akun dibuka.")
+        : selText("Set for this account; it applies as soon as the account opens. Saving a proxy applies immediately — no app restart.", "Terpasang untuk akun ini; berlaku begitu akun dibuka. Menyimpan proxy langsung berlaku — tanpa restart aplikasi."),
     },
     applying: {
       cls: "warn",
-      text: `Proxy applying… · ${label}`,
-      title: st?.message || "Reloading the account through the new proxy and checking its exit IP…",
+      text: `${src} ${selText("applying…", "menerapkan…")} · ${label}`,
+      title: st?.message || selText("Reloading the account through the new proxy and checking its exit IP…", "Memuat ulang akun lewat proxy baru dan mengecek IP keluarnya…"),
     },
     on: {
       cls: "ok",
-      text: `Proxy on · ${label}`,
-      title: "This account's view is open through this proxy. Use Check IP to prove the exit IP inside the account.",
+      text: `${src} ${selText("on", "terpasang")} · ${label}`,
+      title: selText("This account's view is open through this proxy. Use Check IP to prove the exit IP inside the account.", "Tampilan akun ini terbuka lewat proxy ini. Pakai Cek IP untuk membuktikan IP keluar di dalam akun."),
     },
     active: {
       cls: "ok",
-      text: `Proxy active · ${label}${exit}`,
-      title: "Verified: the exit IP inside this account matches the proxy's exit IP.",
+      text: `${src} ${selText("active", "aktif")} · ${label}${exit}`,
+      title: selText("Verified: the exit IP inside this account matches the proxy's exit IP.", "Terverifikasi: IP keluar di dalam akun ini cocok dengan IP keluar proxy."),
     },
     mismatch: {
       cls: "danger",
-      text: `Proxy NOT in effect · ${label}${exit}`,
-      title: st?.message || "The exit IP inside this account is not the proxy's exit IP.",
+      text: `${src} ${selText("NOT in effect", "TIDAK berlaku")} · ${label}${exit}`,
+      title: st?.message || selText("The exit IP inside this account is not the proxy's exit IP.", "IP keluar di dalam akun ini bukan IP keluar proxy."),
     },
     error: {
       cls: "danger",
-      text: `Proxy error · ${label}`,
-      title: st?.message || "The proxy is unreachable; the account is not falling back to your real IP.",
+      text: `${src} error · ${label}`,
+      title: st?.message || `${selText("The proxy is unreachable; the account is not falling back to your real IP.", "Proxy tidak terjangkau; akun tidak jatuh kembali ke IP aslimu.")} ${fixHint}`,
     },
   };
   const b = byState[state] || byState.saved;
@@ -1619,8 +1656,9 @@ function renderAccountCard(acc: MuseAccountRecord, idx: number): string {
         : "";
 
     return `
-      <div class="acc-card compact ${isWarm ? "warm-ready" : ""} ${acc.pinned ? "pinned" : ""} ${needsAuth ? "needs-auth" : ""}" data-select-account="${esc(acc.id)}" draggable="true" title="${esc(compactTitle)}">
+      <div class="acc-card compact ${isWarm ? "warm-ready" : ""} ${acc.pinned ? "pinned" : ""} ${needsAuth ? "needs-auth" : ""} ${accountSelectMode ? "sel-mode" : ""} ${accountSelectMode && selectedAccountIds.has(acc.id) ? "is-selected" : ""}" data-select-account="${esc(acc.id)}" draggable="${accountSelectMode ? "false" : "true"}" title="${esc(compactTitle)}">
         <div class="acc-head">
+          ${accountSelectMode ? selectCheckboxHtml(acc) : ""}
           <div class="acc-avatar-wrap">
             <div class="acc-avatar compact ${acc.avatarUrl ? "has-photo" : ""}" style="${acc.avatarUrl ? "" : `background:${grad}`}">
               ${acc.avatarUrl ? `<img src="${esc(acc.avatarUrl)}" alt="" draggable="false" />` : esc(initial)}
@@ -1641,7 +1679,7 @@ function renderAccountCard(acc: MuseAccountRecord, idx: number): string {
             </div>
             ${
               needsAuth
-                ? `<div class="compact-auth-hint">Awaiting confirmation / approval · Click to handle</div>`
+                ? `<div class="compact-auth-hint" ${accountSelectMode ? `data-no-i18n="1"` : ""}>${accountSelectMode ? selText("Awaiting confirmation / approval · Click to select", "Menunggu konfirmasi / persetujuan · Klik untuk memilih") : "Awaiting confirmation / approval · Click to handle"}</div>`
                 : `<div class="compact-quota-row"${quotaHoverTip ? ` title="${esc(quotaHoverTip)}"` : ""}>
                     ${
                       svc.isMuse && isSyncing && compactBarPct === null
@@ -1667,8 +1705,9 @@ function renderAccountCard(acc: MuseAccountRecord, idx: number): string {
   }
 
   return `
-    <div class="acc-card ${isActive ? "active" : ""} ${acc.pinned ? "pinned" : ""} ${botState === "needs_auth" ? "needs-auth" : ""}" data-select-account="${esc(acc.id)}" draggable="true">
+    <div class="acc-card ${isActive ? "active" : ""} ${acc.pinned ? "pinned" : ""} ${botState === "needs_auth" ? "needs-auth" : ""} ${accountSelectMode ? "sel-mode" : ""} ${accountSelectMode && selectedAccountIds.has(acc.id) ? "is-selected" : ""}" data-select-account="${esc(acc.id)}" draggable="${accountSelectMode ? "false" : "true"}">
       <div class="acc-head">
+        ${accountSelectMode ? selectCheckboxHtml(acc) : ""}
         <div class="acc-avatar-wrap">
           <div class="acc-avatar ${acc.avatarUrl ? "has-photo" : ""}" style="${acc.avatarUrl ? "" : `background:${grad}`}">
             ${acc.avatarUrl ? `<img src="${esc(acc.avatarUrl)}" alt="" draggable="false" />` : esc(initial)}
@@ -1692,7 +1731,7 @@ function renderAccountCard(acc: MuseAccountRecord, idx: number): string {
         ${serviceBadgeHtml(acc)}
         ${!svc.isMuse ? `<span class="badge muted">${esc(svc.homeHost)}</span>` : acc.authState !== "logged_out" ? `<span class="badge ${expiry.tone}">${esc(expiry.text)}</span>` : `<span class="badge danger">Not signed in</span>`}
         ${proxyBadgeHtml(acc)}
-        ${(() => { if (!acc.proxyUrl) return ""; const cached = loadProxyChecks()[acc.id]; if (cached && cached.proxyKey === normalizeProxyInput(acc.proxyUrl) && (cached.exitIp || cached.ok)) { const info = formatProxyCheckBadge(cached, isEnUi); return `<span class="badge ${info.stale ? "muted proxy-check-badge stale" : "ok proxy-check-badge"}" title="${esc(info.title)}">${esc(info.label)}</span>`; } return ""; })()}
+        ${(() => { const effPx = effectiveProxy(acc.proxyUrl, snapshot?.settings?.globalProxyUrl); if (!effPx) return ""; const cached = loadProxyChecks()[acc.id]; if (cached && cached.proxyKey === normalizeProxyInput(effPx.url) && (cached.exitIp || cached.ok)) { const info = formatProxyCheckBadge(cached, isEnUi); return `<span class="badge ${info.stale ? "muted proxy-check-badge stale" : "ok proxy-check-badge"}" title="${esc(info.title)}">${esc(info.label)}</span>`; } return ""; })()}
         ${autoApproveModeOf(acc) !== "off" ? `<span class="badge warn" title="Auto-approve ${autoApproveModeOf(acc) === "full" ? "FULL: every standard one-time Allow card is clicked automatically" : "Filtered: ordinary tool Allow buttons are clicked automatically; payment, pure deletes, passwords and sending to people stay manual"}">Auto-approve: ${autoApproveModeOf(acc) === "full" ? "FULL" : "Filtered"}</span>` : ""}
         ${svc.isMuse && botState === "working" ? `<span class="badge">Working</span>` : svc.isMuse && botState === "needs_auth" ? `<span class="badge warn">Awaiting authorization</span>` : isWarm ? `<span class="badge ok">Online</span>` : ""}
         ${svc.isMuse && isSyncing ? `<span class="badge muted">Syncing…</span>` : ""}
@@ -1701,7 +1740,7 @@ function renderAccountCard(acc: MuseAccountRecord, idx: number): string {
 
       <div class="acc-ops" data-stop-prop="1">
         <button class="btn xs ghost" data-edit-account="${esc(acc.id)}" title="Account settings / Tags / Proxy / Cookie">${ICO.sliders} Configure</button>
-        ${acc.proxyUrl ? `<button class="btn xs ghost" data-check-proxy="${esc(acc.id)}" title="Measure the exit IP inside this account's container and compare it with the proxy's exit IP">Check IP</button>` : ""}
+        ${effectiveProxy(acc.proxyUrl, snapshot?.settings?.globalProxyUrl) ? `<button class="btn xs ghost" data-check-proxy="${esc(acc.id)}" title="${selText("Measure the exit IP inside this account's container and compare it with the proxy's exit IP", "Ukur IP keluar di dalam kontainer akun ini dan bandingkan dengan IP keluar proxy")}">${selText("Check IP", "Cek IP")}</button>` : ""}
         <div class="spacer"></div>
         <button class="icon-op ${acc.pinned ? "active" : ""}" data-pin-account="${esc(acc.id)}" title="${acc.pinned ? "Unpin account" : "Pin account"}">${ICO.pin}</button>
         <button class="icon-op" data-copy-cookie="${esc(acc.id)}" title="Copy Cookie (Netscape)">${ICO.cookie}</button>
@@ -1744,6 +1783,92 @@ function revealInFolderLabel(): string {
   return isWinPlatform() ? "Show in Explorer" : "Show in Finder";
 }
 
+// ------------------------------------------------------------------ Account multi-select
+
+/** Accounts matching the current sidebar search + tag filter, pinned
+ * first. Dashboard and sidebar render the same visible set, so
+ * "Select all" means the same accounts in both places. */
+function visibleAccounts(): Array<{ acc: MuseAccountRecord; idx: number }> {
+  if (!snapshot) return [];
+  if (
+    selectedAccountTag &&
+    !snapshot.accounts.some((a) => (a.tags || []).some((t) => t.trim() === selectedAccountTag))
+  ) {
+    selectedAccountTag = "";
+  }
+  const q = accountSearch.trim().toLowerCase();
+  return snapshot.accounts
+    .map((acc, idx) => ({ acc, idx }))
+    .filter(({ acc }) => {
+      if (selectedAccountTag && !(acc.tags || []).includes(selectedAccountTag)) return false;
+      if (!q) return true;
+      return (
+        acc.alias.toLowerCase().includes(q) ||
+        accountServiceInfo(acc).label.toLowerCase().includes(q) ||
+        accountServiceInfo(acc).homeHost.toLowerCase().includes(q) ||
+        (acc.email || "").toLowerCase().includes(q) ||
+        (acc.note || "").toLowerCase().includes(q) ||
+        (acc.tags || []).some((t) => t.toLowerCase().includes(q))
+      );
+    })
+    .sort((a, b) => Number(Boolean(b.acc.pinned)) - Number(Boolean(a.acc.pinned)) || a.idx - b.idx);
+}
+
+function pruneSelectedAccountIds(): void {
+  if (!snapshot) return;
+  const alive = new Set(snapshot.accounts.map((a) => a.id));
+  for (const id of Array.from(selectedAccountIds)) {
+    if (!alive.has(id)) selectedAccountIds.delete(id);
+  }
+}
+
+function selectedAccounts(): MuseAccountRecord[] {
+  if (!snapshot) return [];
+  return snapshot.accounts.filter((a) => selectedAccountIds.has(a.id));
+}
+
+function toggleSelectedAccount(id: string): void {
+  if (accountSelectBusy) return;
+  if (selectedAccountIds.has(id)) selectedAccountIds.delete(id);
+  else selectedAccountIds.add(id);
+  render();
+}
+
+function exitAccountSelectMode(): void {
+  accountSelectMode = false;
+  selectedAccountIds.clear();
+  render();
+}
+
+function selectCheckboxHtml(acc: MuseAccountRecord): string {
+  const checked = selectedAccountIds.has(acc.id);
+  return `<button type="button" class="sel-check ${checked ? "checked" : ""}" data-toggle-selected="${esc(acc.id)}" aria-pressed="${checked ? "true" : "false"}" aria-label="${esc(selText(`Select ${acc.alias}`, `Pilih ${acc.alias}`))}" title="${esc(selText("Select account", "Pilih akun"))}">${checked ? "✓" : ""}</button>`;
+}
+
+/** Select entry (outside select mode) / shared action bar (inside it).
+ * Rendered in both the sidebar and the Dashboard header; both drive
+ * the same selection state via data-sel-action. */
+function renderSelectBar(scope: "sidebar" | "dashboard"): string {
+  if (!snapshot || snapshot.accounts.length === 0) return "";
+  if (!accountSelectMode) {
+    return `<button type="button" class="btn sm sel-enter" data-sel-action="enter" data-no-i18n="1">${selText("Select", "Pilih")}</button>`;
+  }
+  const count = selectedAccountIds.size;
+  const visible = visibleAccounts();
+  const allVisibleSelected = visible.length > 0 && visible.every(({ acc }) => selectedAccountIds.has(acc.id));
+  const none = count === 0 || accountSelectBusy;
+  return `
+    <div class="sel-bar ${scope === "sidebar" ? "sel-bar-sidebar" : ""}" data-no-i18n="1" role="toolbar" aria-label="${selText("Selected accounts", "Akun terpilih")}">
+      <span class="sel-count">${selText(`${count} selected`, `${count} dipilih`)}</span>
+      <button type="button" class="btn sm" data-sel-action="all" ${visible.length === 0 || allVisibleSelected || accountSelectBusy ? "disabled" : ""} title="${selText("Select every account matching the current search/filter", "Pilih semua akun yang cocok dengan pencarian/filter saat ini")}">${selText("Select all", "Pilih semua")}</button>
+      <button type="button" class="btn sm" data-sel-action="clear" ${none ? "disabled" : ""}>${selText("Clear", "Bersihkan")}</button>
+      <button type="button" class="btn sm primary" data-sel-action="export" ${none ? "disabled" : ""}>${ICO.download} ${selText("Export", "Ekspor")}</button>
+      <button type="button" class="btn sm sel-delete-btn" data-sel-action="delete" ${none ? "disabled" : ""}>${ICO.trash} ${selText("Delete", "Hapus")}</button>
+      <button type="button" class="btn sm" data-sel-action="done" ${accountSelectBusy ? "disabled" : ""}>${selText("Done", "Selesai")}</button>
+    </div>
+  `;
+}
+
 function renderSidebar(): string {
   if (!snapshot || !sectionHasSidebar(snapshot.activeSection)) return "";
 
@@ -1763,28 +1888,13 @@ function renderSidebar(): string {
   const collapsedCls = sidebarCollapsed ? "collapsed" : "";
 
   if (snapshot.activeSection === "accounts" || snapshot.activeSection === "dashboard") {
-    const q = accountSearch.trim().toLowerCase();
     const allTags = Array.from(
       new Set(snapshot.accounts.flatMap((a) => a.tags || []).map((t) => t.trim()).filter(Boolean))
     );
     if (selectedAccountTag && !allTags.includes(selectedAccountTag)) {
       selectedAccountTag = "";
     }
-    const filtered = snapshot.accounts
-      .map((acc, idx) => ({ acc, idx }))
-      .filter(({ acc }) => {
-        if (selectedAccountTag && !(acc.tags || []).includes(selectedAccountTag)) return false;
-        if (!q) return true;
-        return (
-          acc.alias.toLowerCase().includes(q) ||
-          accountServiceInfo(acc).label.toLowerCase().includes(q) ||
-          accountServiceInfo(acc).homeHost.toLowerCase().includes(q) ||
-          (acc.email || "").toLowerCase().includes(q) ||
-          (acc.note || "").toLowerCase().includes(q) ||
-          (acc.tags || []).some((t) => t.toLowerCase().includes(q))
-        );
-      })
-      .sort((a, b) => Number(Boolean(b.acc.pinned)) - Number(Boolean(a.acc.pinned)) || a.idx - b.idx);
+    const filtered = visibleAccounts();
 
     const tagBarHtml =
       allTags.length > 0
@@ -1831,8 +1941,10 @@ function renderSidebar(): string {
             <input class="search-input" id="account-search-input" placeholder="Filter accounts / email / tags…" value="${esc(accountSearch)}" />
           </div>
           ${museAccounts().length > 0 ? `<button class="icon-op" id="btn-refresh-all" title="Refresh quota for all Muse accounts">${ICO.refresh}</button>` : ""}
+          ${!accountSelectMode ? renderSelectBar("sidebar") : ""}
         </div>
         ${tagBarHtml}
+        ${accountSelectMode ? renderSelectBar("sidebar") : ""}
         ${pendingAuthBanner}
         ${noticeHtml}
         <div class="sidebar-body">${cards}</div>
@@ -1964,8 +2076,10 @@ function renderDashboardStage(): string {
     `;
   }
 
-  const cards = snapshot.accounts
-    .map((acc) => {
+  const visible = visibleAccounts();
+  const isFiltered = visible.length !== snapshot.accounts.length;
+  const cards = visible
+    .map(({ acc }) => {
       const svc = accountServiceInfo(acc);
       const q = evaluateAccountQuota(acc);
       const expiry = formatRemainingExpiry(acc.cookieExpiresAtMs, acc.cookieSessionOnly);
@@ -2000,18 +2114,23 @@ function renderDashboardStage(): string {
         : "Never synced";
 
       return `
-        <div class="dash-card">
+        <div class="dash-card ${accountSelectMode ? "sel-mode" : ""} ${accountSelectMode && selectedAccountIds.has(acc.id) ? "is-selected" : ""}" data-dash-card="${esc(acc.id)}">
           <div class="dash-card-head">
+            ${accountSelectMode ? selectCheckboxHtml(acc) : ""}
             <div class="dash-card-name">${esc(acc.alias)}${acc.email ? ` <span class="dash-muted">· ${esc(acc.email)}</span>` : ""}</div>
             ${serviceBadgeHtml(acc)}
             <span class="badge ${sessionBadgeCls}">${esc(sessionLabel)}</span>
           </div>
           ${quotaHtml}
           ${svc.isMuse ? `<div class="dash-row"><span class="dash-muted">Last synced · </span>${esc(lastSynced)}</div>` : ""}
-          <div class="dash-actions">
+          ${
+            accountSelectMode
+              ? `<div class="dash-row dash-muted" data-no-i18n="1">${selectedAccountIds.has(acc.id) ? selText("Selected · click to deselect", "Terpilih · klik untuk batalkan") : selText("Click to select", "Klik untuk memilih")}</div>`
+              : `<div class="dash-actions">
             <button class="btn primary sm" data-dash-open="${esc(acc.id)}">Open account</button>
             ${svc.isMuse ? `<button class="btn sm" data-dash-usage="${esc(acc.id)}">View usage</button>` : ""}
-          </div>
+          </div>`
+          }
         </div>`;
     })
     .join("");
@@ -2020,9 +2139,10 @@ function renderDashboardStage(): string {
     <main class="stage">
       <div class="stage-body">
         <div class="centered-canvas" style="max-width:1020px">
-          <div class="dash-head"><h2>Dashboard</h2></div>
-          <p class="dash-sub">${snapshot.accounts.length} account${snapshot.accounts.length === 1 ? "" : "s"} · ${snapshot.warmAccountIds.length} prewarmed · click a card's button to open it</p>
-          <div class="dash-grid">${cards}</div>
+          <div class="dash-head dash-head-row"><h2>Dashboard</h2>${!accountSelectMode ? renderSelectBar("dashboard") : ""}</div>
+          ${accountSelectMode ? renderSelectBar("dashboard") : ""}
+          <p class="dash-sub">${isFiltered ? `${visible.length} of ${snapshot.accounts.length} accounts · ` : `${snapshot.accounts.length} account${snapshot.accounts.length === 1 ? "" : "s"} · `}${snapshot.warmAccountIds.length} prewarmed · ${accountSelectMode ? `<span data-no-i18n="1">${selText("click a card to select or deselect it", "klik kartu untuk memilih atau membatalkan")}</span>` : "click a card's button to open it"}</p>
+          ${visible.length === 0 ? `<div class="hint-text" style="padding:24px 8px;text-align:center">No matching accounts found.</div>` : `<div class="dash-grid">${cards}</div>`}
         </div>
       </div>
     </main>
@@ -2117,7 +2237,7 @@ function renderAccountsStage(): string {
         <span class="subbar-title">${esc(acc.alias)}</span>
         ${serviceBadgeHtml(acc)}
         ${proxyBadgeHtml(acc)}
-        ${acc.proxyUrl ? `<button class="btn sm" id="btn-check-proxy" title="Measure the exit IP inside this account's container and compare it with the proxy's exit IP">Check IP</button>` : ""}
+        ${effectiveProxy(acc.proxyUrl, snapshot?.settings?.globalProxyUrl) ? `<button class="btn sm" id="btn-check-proxy" title="${selText("Measure the exit IP inside this account's container and compare it with the proxy's exit IP", "Ukur IP keluar di dalam kontainer akun ini dan bandingkan dengan IP keluar proxy")}">${selText("Check IP", "Cek IP")}</button>` : ""}
         <div class="spacer"></div>
         ${
           hasMultipleAccounts
@@ -3048,6 +3168,13 @@ function renderSyncStage(): string {
   `;
 }
 
+// Global proxy settings draft: the saved value is only ever shown
+// masked (host:port), so the input holds a fresh value to replace it
+// and stays empty otherwise. Test uses the draft, or the saved value
+// when the draft is empty.
+let globalProxyDraft = "";
+let globalProxyMsg = "";
+
 function renderSettingsStage(): string {
   if (!snapshot) return `<main class="stage"></main>`;
   const st = snapshot.settings;
@@ -3092,9 +3219,9 @@ function renderSettingsStage(): string {
                 : `${bi("额度新鲜", "Quota fresh")} · ${new Date(acc.lastSyncedAtMs || 0).toLocaleString()}`;
               const loginState = acc.authState === "authenticated" ? bi("已登录", "Logged in")
                 : acc.authState === "logged_out" ? bi("未登录", "Logged out") : bi("登录未知", "Login unknown");
-              const proxyState = !acc.proxyUrl ? bi("直连（无代理）", "Direct (no proxy)")
-                : st ? `${st.state}${st.exitIp ? ` · ${bi("出口 IP", "Exit IP")} ${esc(st.exitIp)}` : ""} · ${esc(st.label)}`
-                : bi("代理已保存，未验证", "Proxy saved, not verified");
+              const effPx = effectiveProxy(acc.proxyUrl, snapshot?.settings?.globalProxyUrl);
+              const proxyState = !effPx ? selText("Direct (no proxy)", "Langsung (tanpa proxy)")
+                : `${selText(effPx.source === "global" ? "Global proxy" : "Account proxy", effPx.source === "global" ? "Proxy global" : "Proxy akun")} · ${st ? `${st.state}${st.exitIp ? ` · ${selText("Exit IP", "IP keluar")} ${esc(st.exitIp)}` : ""} · ${esc(st.label)}` : selText("saved, not verified", "tersimpan, belum terverifikasi")}`;
               const mode = autoApproveModeOf(acc);
               const svc = accountServiceInfo(acc);
               if (!svc.isMuse) {
@@ -3102,6 +3229,30 @@ function renderSettingsStage(): string {
               }
               return `<div class="toggle-row"><div><strong>${esc(acc.alias)}</strong> ${serviceBadgeHtml(acc)}<small>${loginState} · ${quotaState}</small><small>${proxyState} · ${bi("自动批准", "Auto-approve")}: ${mode === "off" ? bi("关", "Off") : mode}</small></div></div>`;
             }).join("")}
+          </div>
+
+
+          <div class="panel-card">
+            <div class="panel-card-title">${selText("Global proxy (desktop)", "Proxy global (desktop)")}</div>
+            <div class="panel-card-desc">${selText(
+              "One proxy for every account that has no proxy of its own. An account's own proxy always wins; with no global proxy, blank accounts stay direct / follow the system as before. Saving applies immediately — open accounts without their own proxy reload through it (login kept), accounts with their own proxy are untouched. A dead or invalid global proxy fails closed with an error badge instead of silently using your real IP. Stored on this device only: never included in backups, sync or exports.",
+              "Satu proxy untuk semua akun yang tidak punya proxy sendiri. Proxy akun sendiri selalu menang; tanpa proxy global, akun kosong tetap langsung / ikut sistem seperti sebelumnya. Simpan langsung berlaku — akun terbuka tanpa proxy sendiri dimuat ulang lewat proxy ini (login tetap), akun dengan proxy sendiri tidak disentuh. Proxy global yang mati atau tidak valid gagal tertutup dengan badge error, bukan diam-diam memakai IP aslimu. Tersimpan hanya di perangkat ini: tidak pernah masuk backup, sinkronisasi, atau ekspor."
+            )}${snapshot.platform === "linux" ? ` ${selText("Linux note: changing to a different proxy applies immediately, but clearing the global proxy only fully takes effect after restarting SwitchShelf (WebKitGTK keeps each account's network context alive).", "Catatan Linux: ganti ke proxy lain langsung berlaku, tapi menghapus proxy global baru berlaku penuh setelah SwitchShelf di-restart (WebKitGTK menjaga konteks jaringan tiap akun tetap hidup).")}` : ""}${snapshot.platform === "win32" ? ` ${selText("On Windows, a proxy with username/password is routed through a local loopback relay.", "Di Windows, proxy dengan username/password dilewatkan relay loopback lokal.")}` : ""}</div>
+            <div class="toggle-row">
+              <div style="flex:1;min-width:260px">
+                <strong>${st.globalProxyUrl
+                  ? `${selText("Saved", "Tersimpan")}: ${esc(maskedProxyLabel(st.globalProxyUrl))} · ${(snapshot.accounts || []).filter((a) => !(a.proxyUrl || "").trim()).length} ${selText("account(s) use it", "akun memakainya")}, ${(snapshot.accounts || []).filter((a) => (a.proxyUrl || "").trim()).length} ${selText("keep their own proxy", "tetap pakai proxy sendiri")}`
+                  : selText("Not set — accounts without their own proxy are direct / follow the system.", "Belum diatur — akun tanpa proxy sendiri langsung / ikut sistem.")}</strong>
+                <small>${selText("Credentials are never shown. Type a new proxy to replace the saved one; leave the box empty to keep it. Supports HTTP / SOCKS5 or ip:port:user:pass.", "Kredensial tidak pernah ditampilkan. Ketik proxy baru untuk mengganti yang tersimpan; kosongkan kotak untuk mempertahankannya. Mendukung HTTP / SOCKS5 atau ip:port:user:pass.")}</small>
+                <div class="field-row" style="margin-top:8px;gap:6px">
+                  <input id="set-global-proxy" class="input mono" type="password" autocomplete="off" style="flex:1;min-width:220px" value="${esc(globalProxyDraft)}" placeholder="${esc(st.globalProxyUrl ? `${maskedProxyLabel(st.globalProxyUrl)} — ${selText("type to replace", "ketik untuk mengganti")}` : "socks5://user:pass@host:port / host:port:user:pass")}" />
+                  <button class="btn sm" id="btn-test-global-proxy">${selText("Test", "Tes")}</button>
+                  <button class="btn sm primary" id="btn-save-global-proxy">${selText("Save", "Simpan")}</button>
+                  ${st.globalProxyUrl ? `<button class="btn sm danger" id="btn-clear-global-proxy">${selText("Clear", "Hapus")}</button>` : ""}
+                </div>
+                ${globalProxyMsg ? `<div class="hint-text">${esc(globalProxyMsg)}</div>` : ""}
+              </div>
+            </div>
           </div>
 
           <div class="panel-card">
@@ -3689,7 +3840,7 @@ function renderModal(): string {
                 const selectedVal = inPresets ? curPx : "__custom__";
                 return `
                   <select id="m-acc-proxy-select" class="input" style="margin-bottom:6px">
-                    <option value="" ${selectedVal === "" ? "selected" : ""}>${bi("跟随系统代理 / VPN（默认）", "Follow System Proxy / VPN (Default)")}</option>
+                    <option value="" ${selectedVal === "" ? "selected" : ""}>${snapshot.settings?.globalProxyUrl ? `${selText("Use global proxy", "Pakai proxy global")} · ${esc(maskedProxyLabel(snapshot.settings.globalProxyUrl))} (${selText("default", "default")})` : bi("跟随系统代理 / VPN（默认）", "Follow System Proxy / VPN (Default)")}</option>
                     ${
                       reused.length > 0
                         ? `<optgroup label="${bi("复用已有账号代理", "Reuse Existing Account Proxy")}">
@@ -3713,11 +3864,11 @@ function renderModal(): string {
                 `;
               })()}
               <div class="field-row">
-                <input id="m-acc-proxy" class="input" placeholder="${bi("留空跟随系统，或填 socks5://user:pass@host:port / host:port:user:pass", "Leave blank for system, or paste socks5://user:pass@host:port / host:port:user:pass")}" value="${esc(modal.proxyUrl)}" />
+                <input id="m-acc-proxy" class="input" placeholder="${snapshot.settings?.globalProxyUrl ? selText("Leave blank to use the global proxy, or paste socks5://user:pass@host:port / host:port:user:pass", "Kosongkan untuk memakai proxy global, atau tempel socks5://user:pass@host:port / host:port:user:pass") : bi("留空跟随系统，或填 socks5://user:pass@host:port / host:port:user:pass", "Leave blank for system, or paste socks5://user:pass@host:port / host:port:user:pass")}" value="${esc(modal.proxyUrl)}" />
                 <button class="btn sm" id="btn-test-proxy">${bi("测试连接", "Test")}</button>
               </div>
               ${modal.proxyTestMsg ? `<div class="hint-text">${esc(modal.proxyTestMsg)}</div>` : ""}
-              <div class="hint-text">Save applies immediately — the account reloads through the new proxy (login kept, popups closed), no app restart, and its badge shows the verified exit IP. A dead proxy shows an error instead of silently using your real IP.${snapshot?.platform === "win32" ? " On Windows, a proxy with username/password is routed through a local loopback relay, so authenticated HTTP/SOCKS5 proxies work in the account view too." : ""}</div>
+              <div class="hint-text">${snapshot.settings?.globalProxyUrl ? `${selText(`Blank uses the global proxy (${maskedProxyLabel(snapshot.settings.globalProxyUrl)}) from Settings; a proxy set here wins over the global one for this account only.`, `Kosong berarti memakai proxy global (${maskedProxyLabel(snapshot.settings.globalProxyUrl)}) dari Pengaturan; proxy yang diisi di sini menang atas proxy global untuk akun ini saja.`)} ` : ""}${selText("Save applies immediately — the account reloads through the new proxy (login kept, popups closed), no app restart, and its badge shows the verified exit IP. A dead proxy shows an error instead of silently using your real IP.", "Simpan langsung berlaku — akun dimuat ulang lewat proxy baru (login tetap, popup ditutup), tanpa restart aplikasi, dan badge-nya menampilkan IP keluar terverifikasi. Proxy mati menampilkan error, bukan diam-diam memakai IP aslimu.")}${snapshot?.platform === "win32" ? ` ${selText("On Windows, a proxy with username/password is routed through a local loopback relay, so authenticated HTTP/SOCKS5 proxies work in the account view too.", "Di Windows, proxy dengan username/password dilewatkan relay loopback lokal, jadi proxy HTTP/SOCKS5 terautentikasi juga jalan di tampilan akun.")}` : ""}</div>
             </div>
             <div class="field">
               <label>${bi("锁定时区（选填，建议与代理/VPN 所在地区一致）", "Lock Time Zone (optional, match your VPN/proxy region)")}</label>
@@ -4569,6 +4720,82 @@ function renderModal(): string {
     `;
   }
 
+  if (modal.kind === "select_export" || modal.kind === "select_delete") {
+    const chosen = selectedAccounts();
+    const listHtml = `
+      <div class="sel-modal-list">
+        ${chosen.map((acc) => `<div class="sel-modal-item"><span class="sel-modal-name">${esc(acc.alias)}</span>${serviceBadgeHtml(acc)}${acc.email ? `<span class="dash-muted">${esc(acc.email)}</span>` : ""}</div>`).join("")}
+      </div>`;
+    if (modal.kind === "select_delete") {
+      return `
+      <div class="${modalBackdropCls}" id="modal-backdrop">
+        <div class="${modalBoxCls}" style="max-width:480px" data-no-i18n="1">
+          <div class="modal-head">
+            <span>${ICO.trash} ${selText(`Delete ${chosen.length} account${chosen.length === 1 ? "" : "s"}?`, `Hapus ${chosen.length} akun?`)}</span>
+            <button class="icon-op" id="btn-close-modal">${ICO.close}</button>
+          </div>
+          <div class="modal-body">
+            <div class="hint-text">${selText("These accounts and their isolated container data (login sessions) will be removed from SwitchShelf, including their group-chat membership. This cannot be undone.", "Akun-akun ini beserta data kontainer terisolasinya (sesi login) akan dihapus dari SwitchShelf, termasuk keanggotaan grup chat-nya. Tindakan ini tidak bisa dibatalkan.")}</div>
+            ${listHtml}
+          </div>
+          <div class="modal-foot">
+            <button class="btn" id="btn-cancel-modal">${selText("Cancel", "Batal")}</button>
+            <button class="btn danger-btn" id="btn-confirm-select-delete" ${chosen.length === 0 ? "disabled" : ""}>${ICO.trash} ${selText(`Delete ${chosen.length}`, `Hapus ${chosen.length}`)}</button>
+          </div>
+        </div>
+      </div>
+    `;
+    }
+    const em = modal;
+    const encrypted = em.format === "encrypted";
+    return `
+      <div class="${modalBackdropCls}" id="modal-backdrop">
+        <div class="${modalBoxCls}" style="max-width:520px" data-no-i18n="1">
+          <div class="modal-head">
+            <span>${ICO.download} ${selText(`Export ${chosen.length} selected account${chosen.length === 1 ? "" : "s"}`, `Ekspor ${chosen.length} akun terpilih`)}</span>
+            <button class="icon-op" id="btn-close-modal" ${em.busy ? "disabled" : ""}>${ICO.close}</button>
+          </div>
+          <div class="modal-body">
+            ${listHtml}
+            <label class="sel-format-card ${encrypted ? "active" : ""}">
+              <input type="radio" name="sel-export-format" value="encrypted" ${encrypted ? "checked" : ""} ${em.busy ? "disabled" : ""} />
+              <span class="sel-format-main">
+                <span class="sel-format-title">${ICO.lock} ${selText("Encrypted backup (.musebackup)", "Backup terenkripsi (.musebackup)")} <span class="badge ok">${selText("Recommended", "Direkomendasikan")}</span></span>
+                <span class="hint-text">${selText("Protected by your passphrase. Import it back with the encrypted-backup import on any platform.", "Dilindungi passphrase kamu. Impor kembali lewat impor backup terenkripsi di platform mana pun.")}</span>
+              </span>
+            </label>
+            ${
+              encrypted
+                ? `<div class="field">
+                    <label>${selText("Passphrase (at least 4 characters)", "Passphrase (minimal 4 karakter)")}</label>
+                    <input id="sel-export-pass" class="input" type="password" autocomplete="new-password" value="${esc(em.passphrase)}" placeholder="${selText("Enter a passphrase…", "Masukkan passphrase…")}" ${em.busy ? "disabled" : ""} />
+                  </div>
+                  <div class="field">
+                    <label>${selText("Confirm passphrase", "Konfirmasi passphrase")}</label>
+                    <input id="sel-export-pass2" class="input" type="password" autocomplete="new-password" value="${esc(em.confirmPassphrase)}" placeholder="${selText("Repeat the passphrase…", "Ulangi passphrase…")}" ${em.busy ? "disabled" : ""} />
+                    <span class="hint-text">${selText("You will need this passphrase to import the file. It cannot be recovered.", "Passphrase ini diperlukan untuk mengimpor file. Tidak bisa dipulihkan jika lupa.")}</span>
+                  </div>`
+                : ""
+            }
+            <label class="sel-format-card ${!encrypted ? "active" : ""}">
+              <input type="radio" name="sel-export-format" value="plain" ${!encrypted ? "checked" : ""} ${em.busy ? "disabled" : ""} />
+              <span class="sel-format-main">
+                <span class="sel-format-title">${ICO.cookie} ${selText("Plain cookies (JSON)", "Cookie plain (JSON)")}</span>
+                <span class="hint-text sel-warn-text">${selText("Warning: this plain JSON file contains full login sessions — anyone who gets it can open these accounts. Never share it.", "Peringatan: file JSON plain ini berisi sesi login penuh — siapa pun yang mendapatkannya bisa membuka akun-akun ini. Jangan pernah membagikannya.")}</span>
+              </span>
+            </label>
+            <div class="hint-text">${selText("Only the selected accounts are included. Proxy and auto-approve settings stay on this device and are not exported.", "Hanya akun terpilih yang disertakan. Pengaturan proxy dan auto-approve tetap di perangkat ini dan tidak diekspor.")}</div>
+            ${em.error ? `<div class="notice-bar error" style="margin:0">${esc(em.error)}</div>` : ""}
+          </div>
+          <div class="modal-foot">
+            <button class="btn" id="btn-cancel-modal" ${em.busy ? "disabled" : ""}>${selText("Cancel", "Batal")}</button>
+            <button class="btn primary" id="btn-confirm-select-export" ${em.busy || chosen.length === 0 ? "disabled" : ""}>${ICO.download} ${em.busy ? selText("Exporting…", "Mengekspor…") : selText("Export", "Ekspor")}</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
   if (modal.kind === "pin_setup") {
     return `
       <div class="${modalBackdropCls}" id="modal-backdrop">
@@ -4655,6 +4882,7 @@ function render(): void {
   applyDynamicAvatarAccent();
   const root = document.getElementById("app");
   if (!root || !snapshot) return;
+  pruneSelectedAccountIds();
 
   const curNotice = snapshot.notice || null;
   if (curNotice !== lastSeenSnapshotNotice) {
@@ -5220,14 +5448,63 @@ function bindEvents(): void {
     void runAction(() => api.setSection("accounts"));
   });
 
+  document.querySelectorAll<HTMLElement>("[data-sel-action]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const action = el.dataset.selAction;
+      if (action === "enter") {
+        accountSelectMode = true;
+        render();
+      } else if (action === "done") {
+        if (!accountSelectBusy) exitAccountSelectMode();
+      } else if (action === "all") {
+        if (accountSelectBusy) return;
+        for (const { acc } of visibleAccounts()) selectedAccountIds.add(acc.id);
+        render();
+      } else if (action === "clear") {
+        if (accountSelectBusy) return;
+        selectedAccountIds.clear();
+        render();
+      } else if (action === "export") {
+        if (accountSelectBusy || selectedAccountIds.size === 0) return;
+        void openModal({
+          kind: "select_export",
+          format: "encrypted",
+          passphrase: "",
+          confirmPassphrase: "",
+          error: "",
+          busy: false,
+        });
+      } else if (action === "delete") {
+        if (accountSelectBusy || selectedAccountIds.size === 0) return;
+        void openModal({ kind: "select_delete" });
+      }
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-toggle-selected]").forEach((el) => {
+    el.addEventListener("click", (e) => {
+      e.stopPropagation();
+      toggleSelectedAccount(el.dataset.toggleSelected!);
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-dash-card]").forEach((el) => {
+    el.addEventListener("click", () => {
+      if (!accountSelectMode) return;
+      toggleSelectedAccount(el.dataset.dashCard!);
+    });
+  });
+
   document.querySelectorAll<HTMLElement>("[data-dash-open]").forEach((el) => {
     el.addEventListener("click", () => {
+      if (accountSelectMode) return;
       void runAction(() => api.selectAccount(el.dataset.dashOpen!));
     });
   });
 
   document.querySelectorAll<HTMLElement>("[data-dash-usage]").forEach((el) => {
     el.addEventListener("click", () => {
+      if (accountSelectMode) return;
       void runAction(async () => {
         const id = el.dataset.dashUsage!;
         await api.selectAccount(id);
@@ -5269,6 +5546,11 @@ function bindEvents(): void {
   };
   const toggleMiniCompanion = async () => {
     const next = !miniMode;
+    if (next) {
+      // Mini mode has no selection UI; leave multi-select behind.
+      accountSelectMode = false;
+      selectedAccountIds.clear();
+    }
     try {
       if (next && snapshot && snapshot.activeSection !== "accounts") {
         await api.setSection("accounts");
@@ -5602,14 +5884,25 @@ function bindEvents(): void {
   document.querySelectorAll<HTMLElement>("[data-select-account]").forEach((el) => {
     const accId = el.dataset.selectAccount!;
     el.onclick = () => {
+      // In select mode a card click toggles selection instead of
+      // switching accounts (sidebar cards and the auth banner alike).
+      if (accountSelectMode) {
+        toggleSelectedAccount(accId);
+        return;
+      }
       void runAction(() => api.selectAccount(accId));
     };
     el.addEventListener("contextmenu", (e) => {
+      if (accountSelectMode) return;
       if (!snapshot || accId === snapshot.activeAccountId || snapshot.accounts.length < 2) return;
       e.preventDefault();
       void openSplitView(accId);
     });
     el.addEventListener("dragstart", (e) => {
+      if (accountSelectMode) {
+        e.preventDefault();
+        return;
+      }
       draggedAccountId = accId;
       el.classList.add("dragging");
       e.dataTransfer?.setData("text/plain", accId);
@@ -6573,6 +6866,61 @@ function bindEvents(): void {
       })
     );
   });
+  document.getElementById("set-global-proxy")?.addEventListener("input", (e) => {
+    globalProxyDraft = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("btn-test-global-proxy")?.addEventListener("click", () => {
+    const draft = normalizeProxyInput(globalProxyDraft);
+    const target = draft || (snapshot?.settings?.globalProxyUrl || "");
+    if (!target) {
+      globalProxyMsg = selText("Type a proxy first, then Test.", "Ketik proxy dulu, lalu Tes.");
+      render();
+      return;
+    }
+    globalProxyMsg = selText("Testing…", "Menguji…");
+    render();
+    void (async () => {
+      try {
+        const res = await api.testProxy(target);
+        const exit = res.exitIp
+          ? ` · ${selText("exit IP", "IP keluar")} ${res.exitIp}${res.exitCountry ? ` (${res.exitCountry})` : ""}`
+          : res.exitIpError
+            ? ` · ${selText("exit IP check failed", "cek IP keluar gagal")}: ${res.exitIpError}`
+            : "";
+        globalProxyMsg = `${maskedProxyLabel(target)} — ${res.message}${exit}`;
+      } catch (err) {
+        globalProxyMsg = err instanceof Error ? err.message : String(err);
+      }
+      render();
+    })();
+  });
+  document.getElementById("btn-save-global-proxy")?.addEventListener("click", () => {
+    const draft = normalizeProxyInput(globalProxyDraft);
+    if (!draft) {
+      globalProxyMsg = snapshot?.settings?.globalProxyUrl
+        ? selText("Nothing typed — the saved global proxy is unchanged. Use Clear to remove it.", "Tidak ada yang diketik — proxy global tersimpan tidak berubah. Pakai Hapus untuk menghapusnya.")
+        : selText("Type a proxy first, then Save.", "Ketik proxy dulu, lalu Simpan.");
+      render();
+      return;
+    }
+    void runAction(async () => {
+      await api.updateSettings({ globalProxyUrl: draft });
+      globalProxyDraft = "";
+      globalProxyMsg = selText(
+        "Global proxy saved — accounts without their own proxy are reloading through it; watch their badges for the verified exit IP.",
+        "Proxy global tersimpan — akun tanpa proxy sendiri sedang dimuat ulang lewat proxy ini; lihat badge-nya untuk IP keluar terverifikasi."
+      );
+    });
+  });
+  document.getElementById("btn-clear-global-proxy")?.addEventListener("click", () => {
+    void runAction(async () => {
+      await api.updateSettings({ globalProxyUrl: null });
+      globalProxyDraft = "";
+      globalProxyMsg = snapshot?.platform === "linux"
+        ? selText("Global proxy cleared — on Linux it fully takes effect after restarting SwitchShelf.", "Proxy global dihapus — di Linux baru berlaku penuh setelah SwitchShelf di-restart.")
+        : selText("Global proxy cleared — accounts without their own proxy are back to direct / system.", "Proxy global dihapus — akun tanpa proxy sendiri kembali langsung / ikut sistem.");
+    });
+  });
   document.getElementById("set-pause-bg-conns")?.addEventListener("change", (e) => {
     void runAction(() =>
       api.updateSettings({ pauseBackgroundConnections: (e.target as HTMLInputElement).checked })
@@ -6691,6 +7039,7 @@ function bindEvents(): void {
   });
 
   const closeCurrentModal = () => {
+    if (modal?.kind === "select_export" && modal.busy) return;
     if (modal?.kind === "update" && snapshot?.updateState?.hasUpdate && snapshot.updateState.latestVersion) {
       rememberDismissedUpdateVersion(snapshot.updateState.latestVersion);
     }
@@ -6701,6 +7050,124 @@ function bindEvents(): void {
   document.getElementById("modal-backdrop")?.addEventListener("click", (e) => {
     if (e.target === e.currentTarget) closeCurrentModal();
   });
+
+  if (modal?.kind === "select_export") {
+    const em = modal;
+    document.querySelectorAll<HTMLInputElement>('input[name="sel-export-format"]').forEach((el) => {
+      el.addEventListener("change", () => {
+        em.format = el.value === "plain" ? "plain" : "encrypted";
+        em.error = "";
+        render();
+      });
+    });
+    document.getElementById("sel-export-pass")?.addEventListener("input", (e) => {
+      em.passphrase = (e.target as HTMLInputElement).value;
+    });
+    document.getElementById("sel-export-pass2")?.addEventListener("input", (e) => {
+      em.confirmPassphrase = (e.target as HTMLInputElement).value;
+    });
+    document.getElementById("btn-confirm-select-export")?.addEventListener("click", () => {
+      void (async () => {
+        const ids = selectedAccounts().map((a) => a.id);
+        if (ids.length === 0 || em.busy) return;
+        if (em.format === "encrypted") {
+          if (em.passphrase.trim().length < 4) {
+            em.error = selText(
+              "Passphrase must be at least 4 characters.",
+              "Passphrase minimal 4 karakter."
+            );
+            render();
+            return;
+          }
+          if (em.passphrase !== em.confirmPassphrase) {
+            em.error = selText("Passphrases do not match.", "Passphrase tidak sama.");
+            render();
+            return;
+          }
+        }
+        em.busy = true;
+        em.error = "";
+        accountSelectBusy = true;
+        render();
+        try {
+          const res =
+            em.format === "encrypted"
+              ? await api.exportSelectedEncryptedBackup(em.passphrase, ids)
+              : await api.exportSelectedCookies(ids);
+          accountSelectBusy = false;
+          if (!res.savedPath) {
+            // Save dialog cancelled: keep the dialog open for a retry.
+            em.busy = false;
+            em.error = selText(
+              "Export cancelled — no file was saved.",
+              "Ekspor dibatalkan — tidak ada file yang disimpan."
+            );
+            render();
+            return;
+          }
+          await openModal(null);
+          showToast(
+            selText(
+              `Exported ${res.accountCount} selected account${res.accountCount === 1 ? "" : "s"}`,
+              `${res.accountCount} akun terpilih diekspor`
+            )
+          );
+        } catch (err) {
+          accountSelectBusy = false;
+          em.busy = false;
+          em.error = err instanceof Error ? err.message : String(err);
+          render();
+        }
+      })();
+    });
+  }
+
+  if (modal?.kind === "select_delete") {
+    document.getElementById("btn-confirm-select-delete")?.addEventListener("click", () => {
+      void (async () => {
+        const ids = selectedAccounts().map((a) => a.id);
+        if (ids.length === 0 || accountSelectBusy) return;
+        accountSelectBusy = true;
+        await openModal(null);
+        render();
+        const failed: Array<{ id: string; message: string }> = [];
+        for (const id of ids) {
+          try {
+            await api.deleteAccount(id);
+            selectedAccountIds.delete(id);
+          } catch (err) {
+            failed.push({ id, message: err instanceof Error ? err.message : String(err) });
+          }
+        }
+        accountSelectBusy = false;
+        pruneSelectedAccountIds();
+        if (failed.length > 0) {
+          // Stay in select mode with only the failures still selected.
+          selectedAccountIds.clear();
+          for (const f of failed) selectedAccountIds.add(f.id);
+          pruneSelectedAccountIds();
+          render();
+          showToast(
+            selText(
+              `Deleted ${ids.length - failed.length} of ${ids.length} accounts. ${failed.length} failed: ${failed[0].message}`,
+              `${ids.length - failed.length} dari ${ids.length} akun dihapus. ${failed.length} gagal: ${failed[0].message}`
+            ),
+            true
+          );
+        } else {
+          accountSelectMode = false;
+          selectedAccountIds.clear();
+          render();
+          showToast(
+            selText(
+              `Deleted ${ids.length} account${ids.length === 1 ? "" : "s"}`,
+              `${ids.length} akun dihapus`
+            )
+          );
+        }
+      })();
+    });
+  }
 
   if (modal?.kind === "relay") {
     const rm = modal;
@@ -7568,8 +8035,16 @@ function setupNativeWindowInteractions(): void {
 
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && modal && !appLocked) {
+      if (modal.kind === "select_export" && modal.busy) return;
       e.preventDefault();
       void openModal(null);
+      return;
+    }
+    if (e.key === "Escape" && accountSelectMode && !accountSelectBusy && !appLocked) {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) return;
+      e.preventDefault();
+      exitAccountSelectMode();
       return;
     }
     const mod = e.metaKey || e.ctrlKey;

@@ -155,12 +155,19 @@ struct AccountServiceInfoView: View {
 
 /// SERVICE / AUTO-APPROVE / PROXY capsules for the big card, grid
 /// and Monitor rows. The service badge always shows; auto-approve
-/// only ever on Muse accounts; proxy only when actually enabled
-/// (a configured-but-off proxy is stated in the detail sheet).
+/// only ever on Muse accounts; the proxy capsule names the
+/// EFFECTIVE source — ACCOUNT PROXY when the account's own proxy
+/// is active, GLOBAL PROXY when it falls back to the Settings
+/// global proxy, and nothing when direct (a configured-but-off
+/// account proxy is stated in the detail sheet). Reads the store
+/// so saving/clearing the global proxy re-badges every affected
+/// account immediately.
 struct AccountBadgesView: View {
     @AppStorage("appLanguage") private var appLanguage = "en"
     let account: MuseAccount
     var onDark: Bool = false
+
+    @EnvironmentObject private var store: AccountStore
 
     var body: some View {
         HStack(spacing: 6) {
@@ -172,15 +179,16 @@ struct AccountBadgesView: View {
                     tint: .orange
                 )
             }
-            if let proxy = account.proxy, proxy.enabled {
+            let effective = store.effectiveProxy(for: account)
+            if let proxy = effective.settings {
                 badge(
-                    text: L("PROXY"),
+                    text: effective.source.badgeLabel,
                     systemImage: "network",
                     tint: .indigo
                 )
                 .accessibilityLabel(String(
-                    format: L("Dedicated proxy on, %@, %@ port %@"),
-                    proxy.type.label, proxy.host, "\(proxy.port)"))
+                    format: L("%@ on, %@, %@ port %@"),
+                    effective.source.label, proxy.type.label, proxy.host, "\(proxy.port)"))
             }
         }
     }
@@ -751,7 +759,7 @@ struct DashboardView: View {
                 activeSheet = .manage
             }
             .font(.subheadline.weight(.semibold))
-            .accessibilityLabel(L("Manage accounts: reorder, rename or delete"))
+            .accessibilityLabel(L("Manage accounts: reorder, rename, export or delete"))
         }
     }
 
@@ -1672,16 +1680,27 @@ struct AccountDetailView: View {
             }
 
             Section {
-                if let proxy = account.proxy {
-                    Label(proxy.badgeText, systemImage: "network")
-                        .foregroundStyle(proxy.enabled ? Color.indigo : Color.secondary)
-                    if !proxy.enabled {
-                        Text(L("Proxy is off for this account."))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                } else {
-                    Text(L("No proxy set for this account."))
+                // Effective route first, source named: account
+                // proxy, global proxy, or direct — never just
+                // "proxy", so the fallback is visible here too.
+                let effective = store.effectiveProxy(for: account)
+                Label(effective.badgeText, systemImage: "network")
+                    .foregroundStyle(effective.settings != nil ? Color.indigo : Color.secondary)
+                if let proxy = account.proxy, !proxy.enabled {
+                    Text(effective.source == .global
+                        ? L("This account's own proxy is off, so it uses the global proxy. Turn the account proxy on to override it.")
+                        : L("Proxy is off for this account."))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else if let proxy = account.proxy, !proxy.isActive {
+                    Text(L("This account's saved proxy is not usable (check its host and port), so the route above is what applies."))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else if account.proxy == nil {
+                    Text(effective.source == .global
+                        ? L("No account proxy set — this account uses the global proxy from Settings. Set an account proxy to override it.")
+                        : L("No proxy set for this account."))
+                        .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 Button {
@@ -1690,9 +1709,9 @@ struct AccountDetailView: View {
                     Label(L("Check IP / test proxy…"), systemImage: "network")
                 }
             } header: {
-                Text(L("Dedicated proxy"))
+                Text(L("Proxy"))
             } footer: {
-                Text(L("Proxy settings and passwords stay on this iPhone and are not included in backups."))
+                Text(L("Account proxy wins over the global proxy; blank or off uses the global proxy, and with no global proxy the account connects directly. Proxy settings and passwords stay on this iPhone and are not included in backups."))
             }
 
             Section {
@@ -1791,6 +1810,15 @@ struct SettingsView: View {
     @State private var alertTitle = ""
     @State private var alertMessage: String?
     @State private var showAlert = false
+    /// Global proxy form: the input is a SecureField (masked) and
+    /// starts empty even when a global proxy is saved — the saved
+    /// password is never shown back, only the masked endpoint.
+    /// Blank + Test tests the saved one; blank + Save keeps it.
+    @State private var globalProxyInput = ""
+    @State private var globalProxyMessage: String?
+    @State private var globalProxyError: String?
+    @State private var isTestingGlobalProxy = false
+    @State private var showClearGlobalProxyConfirmation = false
 
     private enum SettingsSheet: Identifiable {
         case manage
@@ -1813,6 +1841,7 @@ struct SettingsView: View {
             List {
                 languageSection
                 appearanceSection
+                globalProxySection
                 updatesSection
                 healthSection
                 encryptedBackupSection
@@ -1867,6 +1896,16 @@ struct SettingsView: View {
             } message: {
                 Text(alertMessage ?? "")
             }
+            .confirmationDialog(
+                L("Clear the global proxy?"),
+                isPresented: $showClearGlobalProxyConfirmation,
+                titleVisibility: .visible
+            ) {
+                Button(L("Clear global proxy"), role: .destructive) { clearGlobalProxy() }
+                Button(L("Cancel"), role: .cancel) {}
+            } message: {
+                Text(L("Accounts without their own proxy go back to your normal connection right away, and their open pages reload. The saved password is deleted too."))
+            }
         }
     }
 
@@ -1916,6 +1955,145 @@ struct SettingsView: View {
             Text(L("Appearance"))
         } footer: {
             Text(L("Follow the iPhone setting, or always use light or dark. It applies right away and is saved on this iPhone."))
+        }
+    }
+
+    /// Global proxy: one fallback route for every account without
+    /// its own active proxy. Input is masked (SecureField) because
+    /// the pasted URL usually carries the password; the saved value
+    /// is shown only as a masked endpoint. Test proves the entered
+    /// (or, when blank, the saved) proxy and reports its exit IP
+    /// labelled "Global proxy". Save/Clear apply immediately to
+    /// open/affected accounts (AccountStore discards their live
+    /// views; accounts with their own proxy are untouched) and
+    /// fail closed — a dead global proxy never falls back to the
+    /// phone's real IP.
+    private var globalProxySection: some View {
+        Section {
+            if let global = store.globalProxy {
+                Label(
+                    String(format: L("Global proxy on · %@"), global.maskedUrlString),
+                    systemImage: "network")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Color.indigo)
+                    .lineLimit(1)
+            } else {
+                Label(L("No global proxy — accounts without an account proxy connect directly."),
+                      systemImage: "network.slash")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            SecureField(
+                store.globalProxy == nil
+                    ? "protocol://user:pass@host:port"
+                    : L("Saved — paste a new address to replace it"),
+                text: $globalProxyInput)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .keyboardType(.URL)
+                .accessibilityLabel(L("Global proxy address"))
+            Button {
+                testGlobalProxy()
+            } label: {
+                if isTestingGlobalProxy {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text(L("Testing…"))
+                    }
+                } else {
+                    Label(L("Test connection"), systemImage: "bolt.horizontal.circle")
+                }
+            }
+            .disabled(isTestingGlobalProxy
+                || (globalProxyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    && store.globalProxy == nil))
+            HStack(spacing: 12) {
+                Button(L("Save global proxy")) { saveGlobalProxy() }
+                    .font(.body.weight(.semibold))
+                    .disabled(globalProxyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Spacer(minLength: 8)
+                Button(L("Clear"), role: .destructive) {
+                    showClearGlobalProxyConfirmation = true
+                }
+                .disabled(store.globalProxy == nil
+                    && globalProxyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            if let globalProxyMessage {
+                Text(globalProxyMessage)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            if let globalProxyError {
+                Label(globalProxyError, systemImage: "exclamationmark.triangle.fill")
+                    .font(.subheadline)
+                    .foregroundStyle(.red)
+            }
+        } header: {
+            Text(L("Global proxy"))
+        } footer: {
+            Text(L("Used by every account whose own proxy is blank or off — an account proxy always wins. Saving or clearing applies right away to open accounts without their own proxy (their pages reload, logins kept); if the global proxy is down those accounts will not load instead of silently using your real IP. Accepts http:// or socks5:// with user:pass@host:port, or host:port:user:pass. Stored only on this iPhone (password in the Keychain) and never included in backups or exports. Test contacts api.ipify.org through the proxy to show its exit IP."))
+        }
+    }
+
+    /// Parses the masked input. Nil (with the inline error set)
+    /// when the text is not a usable proxy address.
+    private func parsedGlobalProxyInput() -> (settings: AccountProxySettings, password: String?)? {
+        guard let parsed = AccountProxySettings.parse(globalProxyInput) else {
+            globalProxyError = L("That does not look like a proxy address. Use protocol://user:pass@host:port (protocol is http or socks5) or host:port:user:pass.")
+            return nil
+        }
+        return parsed
+    }
+
+    private func testGlobalProxy() {
+        globalProxyError = nil
+        globalProxyMessage = nil
+        let settings: AccountProxySettings
+        let password: String?
+        if globalProxyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            guard let saved = store.globalProxy else { return }
+            settings = saved
+            password = saved.username == nil ? nil : store.globalProxyPassword()
+        } else {
+            guard let parsed = parsedGlobalProxyInput() else { return }
+            settings = parsed.settings
+            password = parsed.password
+        }
+        isTestingGlobalProxy = true
+        Task { @MainActor in
+            let message = await WebViewManager.testProxy(
+                settings: settings, password: password)
+            globalProxyMessage = String(format: L("Global proxy: %@"), message)
+            isTestingGlobalProxy = false
+        }
+    }
+
+    private func saveGlobalProxy() {
+        globalProxyError = nil
+        globalProxyMessage = nil
+        guard let parsed = parsedGlobalProxyInput() else { return }
+        let affected = store.accounts.filter { $0.proxy?.isActive != true }.count
+        let saved = store.updateGlobalProxy(
+            settings: parsed.settings,
+            passwordChange: parsed.password.map { ProxyPasswordChange.set($0) } ?? .remove)
+        if saved {
+            globalProxyInput = ""
+            globalProxyMessage = String(
+                format: L("Global proxy saved · %@. It now applies to %@ account(s) without their own proxy; open pages reload through it."),
+                parsed.settings.maskedUrlString, "\(affected)")
+        } else {
+            globalProxyError = L("The password could not be saved to the Keychain, so nothing was changed. Unlock the iPhone and try again.")
+        }
+    }
+
+    private func clearGlobalProxy() {
+        globalProxyError = nil
+        globalProxyMessage = nil
+        if store.updateGlobalProxy(settings: nil, passwordChange: .remove) {
+            globalProxyInput = ""
+            globalProxyMessage = L("Global proxy cleared. Accounts without their own proxy now connect directly.")
+        } else {
+            globalProxyError = L("The global proxy could not be cleared. Try again.")
         }
     }
 
@@ -2013,7 +2191,9 @@ struct SettingsView: View {
         let login = account.cookies.isEmpty ? L("Not logged in") : L("Logged in")
         let service = (account.serviceId == "custom" ? L("Custom") : account.service.label)
             + " · " + account.homeHost
-        let proxy = account.proxy?.isActive == true ? (account.proxy?.badgeText ?? L("Proxy")) : L("Direct (no proxy)")
+        // Effective route with its source (Account proxy / Global
+        // proxy / Direct), same resolution as the badges.
+        let proxy = store.effectiveProxy(for: account).badgeText
         guard account.isMuse else {
             return "\(service) · \(login)\n\(proxy)"
         }
@@ -2081,7 +2261,7 @@ struct SettingsView: View {
         Section {
             settingsRow(
                 title: L("Manage accounts"),
-                subtitle: L("Reorder, rename, proxy or delete"),
+                subtitle: L("Reorder, rename, proxy, export or delete"),
                 systemImage: "person.2",
                 tint: .indigo
             ) {
@@ -2366,7 +2546,7 @@ struct EncryptedBackupImportView: View {
                     SecureField(L("Backup password"), text: $password)
                         .textContentType(.password)
                 } footer: {
-                    Text(L("Enter the password for this backup file. Accounts already on this iPhone are skipped; imported accounts start with auto-approve off and no proxy."))
+                    Text(L("Enter the password for this backup file. Accounts already on this iPhone are skipped; imported accounts start with auto-approve off and no account proxy (the global proxy, if set, still applies to them)."))
                 }
                 if let errorMessage {
                     Section {
@@ -2468,7 +2648,7 @@ func deleteMuseAccount(_ account: MuseAccount, from store: AccountStore) {
 
 /// Where reorder lives now that the dashboard is cards instead of a List,
 /// plus rename, delete with confirmation per account, and a Select mode
-/// for deleting several accounts at once.
+/// for exporting or deleting several accounts at once.
 ///
 /// The three modes are deliberately kept apart so their gestures can never
 /// be confused:
@@ -2482,15 +2662,20 @@ func deleteMuseAccount(_ account: MuseAccount, from store: AccountStore) {
 ///   onMove at all (so a long press cannot lift a row either) — tapping a
 ///   row only checks or unchecks it. Select All / Deselect All follows
 ///   the list as it is right now, a bottom bar counts the selection and
-///   holds Delete (n), and Cancel leaves the mode with the selection
-///   cleared. Cancelling the confirmation itself keeps the selection, so
-///   it can still be adjusted — same as Mail or Photos.
+///   holds Export (n) and Delete (n), and Cancel leaves the mode with
+///   the selection cleared. Export opens a format sheet (encrypted
+///   .musebackup or plain JSON) for exactly the checked accounts;
+///   cancelling that sheet or the delete confirmation keeps the
+///   selection, so it can still be adjusted — same as Mail or Photos.
 struct ManageAccountsView: View {
     @AppStorage("appLanguage") private var appLanguage = "en"
     @EnvironmentObject private var store: AccountStore
     @Environment(\.dismiss) private var dismiss
-    @State private var renameTarget: MuseAccount?
-    @State private var proxyTarget: MuseAccount?
+    @State private var activeSheet: ManageSheet?
+    /// Set by the selected-accounts export sheet just before it
+    /// dismisses; the share sheet is presented from the sheet's
+    /// onDismiss, same sequencing as Settings.
+    @State private var pendingShareURL: URL?
     @State private var deletionRequest: DeletionRequest?
     @State private var showDeleteConfirmation = false
     /// Owned here instead of read from the environment, so entering Select
@@ -2507,6 +2692,31 @@ struct ManageAccountsView: View {
     private enum DeletionRequest {
         case single(MuseAccount)
         case selected([MuseAccount])
+    }
+
+    /// One item-driven sheet for rename, proxy, selected-accounts
+    /// export and the export's share sheet — stacked `sheet`
+    /// modifiers have the same flaky history as elsewhere, and the
+    /// export snapshots the selected accounts when Export is tapped,
+    /// so the sheet always exports exactly what was checked.
+    private enum ManageSheet: Identifiable {
+        case rename(MuseAccount)
+        case proxy(MuseAccount)
+        case exportSelected([MuseAccount])
+        case share(URL)
+
+        var id: String {
+            switch self {
+            case .rename(let account):
+                return "rename-\(account.id.uuidString)"
+            case .proxy(let account):
+                return "proxy-\(account.id.uuidString)"
+            case .exportSelected(let accounts):
+                return "export-selected-" + accounts.map { $0.id.uuidString }.joined(separator: "-")
+            case .share(let url):
+                return "share-\(url.path)"
+            }
+        }
     }
 
     var body: some View {
@@ -2543,7 +2753,7 @@ struct ManageAccountsView: View {
                     } else if !isEditing {
                         if !store.accounts.isEmpty {
                             Button(L("Select")) { beginSelecting() }
-                                .accessibilityHint(L("Select several accounts to delete at once"))
+                                .accessibilityHint(L("Select several accounts to export or delete at once"))
                         }
                         Button(L("Done")) { dismiss() }
                             .font(.body.weight(.semibold))
@@ -2552,14 +2762,31 @@ struct ManageAccountsView: View {
             }
             .safeAreaInset(edge: .bottom) {
                 if isSelecting && !store.accounts.isEmpty {
-                    deleteBar
+                    selectionBar
                 }
             }
-            .sheet(item: $renameTarget) { account in
-                RenameAccountView(account: account)
-            }
-            .sheet(item: $proxyTarget) { account in
-                ProxySettingsView(account: account)
+            .sheet(item: $activeSheet, onDismiss: {
+                // Selected-accounts export finishes by handing the
+                // file to the share sheet; present it only after the
+                // export sheet has fully left, or the two
+                // presentations fight.
+                if let url = pendingShareURL {
+                    pendingShareURL = nil
+                    activeSheet = .share(url)
+                }
+            }) { sheet in
+                switch sheet {
+                case .rename(let account):
+                    RenameAccountView(account: account)
+                case .proxy(let account):
+                    ProxySettingsView(account: account)
+                case .exportSelected(let accounts):
+                    SelectedAccountsExportView(accounts: accounts) { url in
+                        pendingShareURL = url
+                    }
+                case .share(let url):
+                    ShareSheet(items: [url])
+                }
             }
             .confirmationDialog(Text(deletionDialogTitle), isPresented: $showDeleteConfirmation, titleVisibility: .visible) {
                 if let request = deletionRequest {
@@ -2615,9 +2842,9 @@ struct ManageAccountsView: View {
 
     private var footerText: String {
         if isSelecting {
-            return L("Tap accounts to select them, then Delete. Select All picks every account in this list.")
+            return L("Tap accounts to select them, then Export or Delete. Select All picks every account in this list.")
         }
-        return L("Tap Edit, then drag the handles to change the order accounts appear in on the dashboard and in the switcher. Tap Select to delete several accounts at once.")
+        return L("Tap Edit, then drag the handles to change the order accounts appear in on the dashboard and in the switcher. Tap Select to export or delete several accounts at once.")
     }
 
     private var emptyState: some View {
@@ -2645,12 +2872,12 @@ struct ManageAccountsView: View {
             Spacer(minLength: 8)
             Menu {
                 Button {
-                    renameTarget = account
+                    activeSheet = .rename(account)
                 } label: {
                     Label(L("Rename"), systemImage: "pencil")
                 }
                 Button {
-                    proxyTarget = account
+                    activeSheet = .proxy(account)
                 } label: {
                     Label(L("Dedicated proxy…"), systemImage: "network")
                 }
@@ -2696,7 +2923,7 @@ struct ManageAccountsView: View {
         .accessibilityLabel("\(account.name), \(subtitle(for: account))")
         .accessibilityValue(isSelected ? L("Selected") : L("Not selected"))
         .accessibilityAddTraits(isSelected ? .isSelected : [])
-        .accessibilityHint(isSelected ? L("Tap to deselect") : L("Tap to select for deletion"))
+        .accessibilityHint(isSelected ? L("Tap to deselect") : L("Tap to select"))
     }
 
     private func accountText(_ account: MuseAccount) -> some View {
@@ -2718,10 +2945,19 @@ struct ManageAccountsView: View {
             Text(String(format: L("%@ cookies"), "\(account.cookieCount)"))
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            if let proxy = account.proxy {
+            // Effective route, source named — a global fallback
+            // shows here even though the account itself has no
+            // proxy configured. Direct accounts show no line.
+            let effective = store.effectiveProxy(for: account)
+            if effective.settings != nil {
+                Label(effective.badgeText, systemImage: "network")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color.indigo)
+                    .lineLimit(1)
+            } else if let proxy = account.proxy, !proxy.enabled {
                 Label(proxy.badgeText, systemImage: "network")
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(proxy.enabled ? Color.indigo : Color.secondary)
+                    .foregroundStyle(Color.secondary)
                     .lineLimit(1)
             }
         }
@@ -2746,30 +2982,50 @@ struct ManageAccountsView: View {
         !store.accounts.isEmpty && selectedAccounts.count == store.accounts.count
     }
 
-    private var deleteBar: some View {
+    private var selectionBar: some View {
         VStack(spacing: 0) {
             Divider()
-            HStack(spacing: 12) {
-                Text(selectedCountText)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
-                Spacer(minLength: 8)
-                Button(role: .destructive) {
-                    let accounts = selectedAccounts
-                    if !accounts.isEmpty {
-                        requestDeletion(.selected(accounts))
-                    }
-                } label: {
-                    Label(String(format: L("Delete (%@)"), "\(selectedAccounts.count)"), systemImage: "trash")
-                        .font(.body.weight(.semibold))
+            VStack(spacing: 10) {
+                HStack(spacing: 12) {
+                    Text(selectedCountText)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                    Spacer(minLength: 8)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(.red)
-                .disabled(selectedAccounts.isEmpty)
-                .accessibilityLabel(selectedAccounts.isEmpty
-                    ? L("Delete, nothing selected")
-                    : String(format: L("Delete %@ selected accounts"), "\(selectedAccounts.count)"))
+                HStack(spacing: 12) {
+                    Button {
+                        let accounts = selectedAccounts
+                        if !accounts.isEmpty {
+                            activeSheet = .exportSelected(accounts)
+                        }
+                    } label: {
+                        Label(String(format: L("Export (%@)"), "\(selectedAccounts.count)"), systemImage: "square.and.arrow.up")
+                            .font(.body.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(selectedAccounts.isEmpty)
+                    .accessibilityLabel(selectedAccounts.isEmpty
+                        ? L("Export, nothing selected")
+                        : String(format: L("Export %@ selected accounts"), "\(selectedAccounts.count)"))
+                    Button(role: .destructive) {
+                        let accounts = selectedAccounts
+                        if !accounts.isEmpty {
+                            requestDeletion(.selected(accounts))
+                        }
+                    } label: {
+                        Label(String(format: L("Delete (%@)"), "\(selectedAccounts.count)"), systemImage: "trash")
+                            .font(.body.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+                    .disabled(selectedAccounts.isEmpty)
+                    .accessibilityLabel(selectedAccounts.isEmpty
+                        ? L("Delete, nothing selected")
+                        : String(format: L("Delete %@ selected accounts"), "\(selectedAccounts.count)"))
+                }
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
@@ -2892,6 +3148,222 @@ private func selectedDeletionMessage(names: [String]) -> String {
     return String(format: L("%@ — these %@ accounts and their saved session cookies are removed from this iPhone. This cannot be undone."), summary, "\(names.count)")
 }
 
+// MARK: - Export selected accounts
+
+/// Format chooser for exporting only the accounts checked in
+/// Manage accounts' Select mode. Both choices write the existing
+/// backup formats — encrypted .musebackup (recommended,
+/// passphrase-protected) or plain JSON — with the account list
+/// narrowed to the selection, so either file imports on Mac,
+/// Windows, iOS or Android exactly like a full backup. Group
+/// chats are not included: they can reference accounts that were
+/// not selected. Auto-approve and proxy settings stay local, as
+/// in every backup.
+struct SelectedAccountsExportView: View {
+    @AppStorage("appLanguage") private var appLanguage = "en"
+    /// Snapshot taken when Export was tapped in Select mode.
+    let accounts: [MuseAccount]
+    /// Called with the written file before this sheet dismisses;
+    /// Manage accounts presents the share sheet from its onDismiss.
+    let onExported: (URL) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var format: ExportFormat = .encrypted
+    @State private var password = ""
+    @State private var repeatedPassword = ""
+    @State private var errorMessage: String?
+    @State private var isExporting = false
+
+    private enum ExportFormat {
+        case encrypted
+        case plain
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Text(accountNamesSummary(accounts.map { $0.name }))
+                        .font(.subheadline)
+                } header: {
+                    Text(accounts.count == 1
+                        ? L("Export 1 selected account")
+                        : String(format: L("Export %@ selected accounts"), "\(accounts.count)"))
+                } footer: {
+                    Text(L("Only the selected accounts are exported. Group chats are not included, and auto-approve and proxy settings stay on this iPhone."))
+                }
+                Section {
+                    formatRow(
+                        .encrypted,
+                        title: L("Encrypted .musebackup (recommended)"),
+                        subtitle: L("Password-protected. Same .musebackup format as Mac and Windows."),
+                        systemImage: "lock.doc"
+                    )
+                    formatRow(
+                        .plain,
+                        title: L("Plain JSON"),
+                        subtitle: L("No password. Same JSON format as the plain cookies backup."),
+                        systemImage: "doc.text"
+                    )
+                } header: {
+                    Text(L("Format"))
+                }
+                if format == .encrypted {
+                    Section {
+                        SecureField(L("Password (at least 4 characters)"), text: $password)
+                            .textContentType(.newPassword)
+                        SecureField(L("Repeat password"), text: $repeatedPassword)
+                            .textContentType(.newPassword)
+                    } header: {
+                        Text(L("Backup password"))
+                    } footer: {
+                        Text(L("Anyone with the file and its password is logged in as you. Keep both safe."))
+                    }
+                } else {
+                    Section {
+                        Label(
+                            L("Warning: this file contains full login sessions — anyone who gets it can open your accounts. Prefer the encrypted .musebackup. Proxy settings and passwords are not included."),
+                            systemImage: "exclamationmark.triangle.fill"
+                        )
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.orange)
+                    }
+                }
+                if let errorMessage {
+                    Section {
+                        Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.orange)
+                    }
+                }
+            }
+            .navigationTitle(L("Export selected accounts"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(L("Cancel")) { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(L("Export")) {
+                        exportSelected()
+                    }
+                    .disabled(isExporting || accounts.isEmpty
+                        || (format == .encrypted && password.isEmpty))
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+    }
+
+    private func formatRow(
+        _ rowFormat: ExportFormat,
+        title: String,
+        subtitle: String,
+        systemImage: String
+    ) -> some View {
+        Button {
+            format = rowFormat
+            errorMessage = nil
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: systemImage)
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(.indigo)
+                    .frame(width: 28)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title)
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 8)
+                if format == rowFormat {
+                    Image(systemName: "checkmark")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(.indigo)
+                        .accessibilityHidden(true)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(format == rowFormat ? .isSelected : [])
+    }
+
+    private func exportSelected() {
+        guard !accounts.isEmpty else { return }
+        switch format {
+        case .plain:
+            guard let data = CookieSync.exportData(accounts: accounts) else {
+                errorMessage = L("Could not write the backup file.")
+                return
+            }
+            writeAndShare(data: data, fileName: fileName(withExtension: "json"))
+        case .encrypted:
+            let trimmed = password.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.count >= 4 else {
+                errorMessage = L("The backup password must be at least 4 characters.")
+                return
+            }
+            guard password == repeatedPassword else {
+                errorMessage = L("Passwords do not match.")
+                return
+            }
+            isExporting = true
+            errorMessage = nil
+            let accounts = self.accounts
+            let name = fileName(withExtension: "musebackup")
+            // PBKDF2 at 120k iterations is deliberately slow; keep
+            // it off the main thread so the sheet does not freeze.
+            Task.detached(priority: .userInitiated) {
+                do {
+                    let data = try EncryptedBackup.exportData(
+                        accounts: accounts,
+                        groups: [],
+                        includeGroups: false,
+                        password: trimmed
+                    )
+                    let url = FileManager.default.temporaryDirectory
+                        .appendingPathComponent(name)
+                    try data.write(to: url)
+                    await MainActor.run {
+                        isExporting = false
+                        onExported(url)
+                        dismiss()
+                    }
+                } catch {
+                    await MainActor.run {
+                        isExporting = false
+                        errorMessage = (error as? LocalizedError)?.errorDescription
+                            ?? L("Could not create the encrypted backup.")
+                    }
+                }
+            }
+        }
+    }
+
+    private func fileName(withExtension fileExtension: String) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd"
+        return "switchshelf-selected-accounts-\(formatter.string(from: Date())).\(fileExtension)"
+    }
+
+    private func writeAndShare(data: Data, fileName: String) {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(fileName)
+        do {
+            try data.write(to: url)
+            onExported(url)
+            dismiss()
+        } catch {
+            errorMessage = L("Could not write the backup file.")
+        }
+    }
+}
+
 // MARK: - Rename
 
 /// Small focused rename sheet, used from both the dashboard card menu and
@@ -2979,6 +3451,8 @@ struct ProxySettingsView: View {
     @State private var errorMessage: String?
     @State private var testMessage: String?
     @State private var isTesting = false
+    @State private var checkIPMessage: String?
+    @State private var isCheckingIP = false
     @State private var showTutorial = false
     @State private var showRemoveConfirmation = false
     @State private var duplicateNames: String? = nil
@@ -2995,15 +3469,54 @@ struct ProxySettingsView: View {
 
     private var hasSavedPassword: Bool { store.hasProxyPassword(id: account.id) }
 
+    /// The SAVED effective route right now (unsaved field edits do
+    /// not count until Save), resolved against the live store so a
+    /// global change behind this sheet is reflected too.
+    private var savedEffectiveProxy: EffectiveProxy {
+        store.effectiveProxy(for: store.account(id: account.id) ?? account)
+    }
+
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    Label(savedEffectiveProxy.badgeText, systemImage: "network")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(savedEffectiveProxy.settings != nil ? Color.indigo : Color.secondary)
+                    Button {
+                        checkSavedExitIP()
+                    } label: {
+                        if isCheckingIP {
+                            HStack(spacing: 8) {
+                                ProgressView().controlSize(.small)
+                                Text(L("Checking exit IP…"))
+                            }
+                        } else {
+                            Label(L("Check IP"), systemImage: "globe")
+                        }
+                    }
+                    .disabled(isCheckingIP)
+                    if let checkIPMessage {
+                        Text(checkIPMessage)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                } header: {
+                    Text(L("Effective route (saved)"))
+                } footer: {
+                    Text(L("Check IP measures the exit IP through the saved route above and names its source — Account proxy, Global proxy, or Direct. It contacts api.ipify.org through that route only."))
+                }
+
                 Section {
                     Toggle(isOn: $enabled) {
                         Text(L("Use a dedicated proxy for this account"))
                     }
                 } footer: {
-                    Text(L("Only this account's traffic uses it — sign-in and everything it loads included, whatever the service. Other accounts keep their own connection. If the proxy is down, this account will not load instead of silently using your real IP."))
+                    if let global = store.globalProxy {
+                        Text(String(format: L("Only this account's traffic uses it — sign-in and everything it loads included, whatever the service — and it wins over the global proxy. Leave this blank or off and the account uses the global proxy (%@) instead. If the proxy in effect is down, this account will not load instead of silently using your real IP."), global.maskedUrlString))
+                    } else {
+                        Text(L("Only this account's traffic uses it — sign-in and everything it loads included, whatever the service. Other accounts keep their own connection. Leave this blank or off and the account connects directly (no global proxy is set in Settings). If the proxy is down, this account will not load instead of silently using your real IP."))
+                    }
                 }
 
                 Section {
@@ -3067,7 +3580,7 @@ struct ProxySettingsView: View {
                     }
                     .disabled(isTesting)
                     if let testMessage {
-                        Text(L(testMessage))
+                        Text(testMessage)
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }
@@ -3077,7 +3590,9 @@ struct ProxySettingsView: View {
                             .foregroundStyle(.red)
                     }
                 } footer: {
-                    Text(L("Saving reloads this account's page next time you open it, so the new route applies to everything. The login itself is kept."))
+                    Text(store.globalProxy == nil
+                        ? L("Saving reloads this account's page next time you open it, so the new route applies to everything. The login itself is kept. Blank or off means direct while no global proxy is set.")
+                        : L("Saving reloads this account's page next time you open it, so the new route applies to everything. The login itself is kept. Blank or off means this account uses the global proxy."))
                 }
 
                 if account.proxy != nil {
@@ -3125,7 +3640,9 @@ struct ProxySettingsView: View {
                 Button(L("Remove proxy"), role: .destructive) { removeProxy() }
                 Button(L("Cancel"), role: .cancel) {}
             } message: {
-                Text(L("The saved password is deleted too, and the account goes back to your normal connection."))
+                Text(store.globalProxy == nil
+                    ? L("The saved password is deleted too, and the account goes back to your normal connection.")
+                    : L("The saved password is deleted too, and the account goes back to using the global proxy."))
             }
         }
     }
@@ -3242,6 +3759,9 @@ struct ProxySettingsView: View {
         testMessage = L("Filled in. Test the connection, then Save.")
     }
 
+    /// Tests the fields as entered — always the ACCOUNT proxy
+    /// candidate, labelled as such, even when the saved effective
+    /// route is currently the global proxy or direct.
     private func testConnection() {
         guard let settings = validatedSettings(forTest: true) else { return }
         let password = effectivePassword(for: settings)
@@ -3249,8 +3769,29 @@ struct ProxySettingsView: View {
         testMessage = nil
         Task { @MainActor in
             let message = await WebViewManager.testProxy(settings: settings, password: password, homeURL: account.homeURL)
-            testMessage = message
+            testMessage = String(format: L("Account proxy: %@"), message)
             isTesting = false
+        }
+    }
+
+    /// Check IP through the SAVED effective route, with the
+    /// password from whichever Keychain item owns that route.
+    private func checkSavedExitIP() {
+        let effective = savedEffectiveProxy
+        let password: String?
+        if effective.settings?.username == nil {
+            password = nil
+        } else if effective.source == .account {
+            password = ProxyKeychain.load(accountID: account.id)
+        } else {
+            password = store.globalProxyPassword()
+        }
+        isCheckingIP = true
+        checkIPMessage = nil
+        Task { @MainActor in
+            checkIPMessage = await WebViewManager.checkExitIP(
+                effective: effective, password: password)
+            isCheckingIP = false
         }
     }
 }

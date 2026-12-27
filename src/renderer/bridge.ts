@@ -220,6 +220,20 @@ export interface MuseDesktopApi {
     accountCount: number;
     cookieCount: number;
   }>;
+  /** Encrypted .musebackup containing ONLY the given accounts
+   * (same envelope/payload format as exportEncryptedBackup, so the
+   * existing importers read it; proxy + auto-approve are excluded). */
+  exportSelectedEncryptedBackup: (
+    passphrase: string,
+    accountIds: string[]
+  ) => Promise<{ savedPath: string | null; accountCount: number; cookieAccountCount: number }>;
+  /** Plain JSON cookie backup containing ONLY the given accounts
+   * (same format as exportAllCookies). */
+  exportSelectedCookies: (accountIds: string[]) => Promise<{
+    savedPath: string | null;
+    accountCount: number;
+    cookieCount: number;
+  }>;
   importPlainBackup: () => Promise<{
     snapshot: ManagerSnapshot;
     summary: { addedAccounts: number; cookieCount: number; skippedDuplicates: number } | null;
@@ -390,6 +404,9 @@ export function createNativeMuseApi(): MuseDesktopApi {
     exportEncryptedBackup: (passphrase) => invoke("exportEncryptedBackup", passphrase),
     importEncryptedBackup: (passphrase) => invoke("importEncryptedBackup", passphrase),
     exportAllCookies: () => invoke("exportAllCookies"),
+    exportSelectedEncryptedBackup: (passphrase, accountIds) =>
+      invoke("exportSelectedEncryptedBackup", passphrase, accountIds),
+    exportSelectedCookies: (accountIds) => invoke("exportSelectedCookies", accountIds),
     importPlainBackup: () => invoke("importPlainBackup"),
     importLegacyChromeExport: () => invoke("importLegacyChromeExport"),
     testWebDav: (cfg) => invoke("testWebDav", cfg),

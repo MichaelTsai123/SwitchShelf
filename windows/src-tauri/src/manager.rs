@@ -17,7 +17,7 @@ use crate::models::{
   ensure_builtin_plugins, generate_random_hex, generate_relay_e2ee_key,
   is_cookie_domain_allowed, is_navigation_allowed, load_store, merge_site_adapters,
   normalize_service_id, now_ms, resolve_adapter_for_host, save_store_atomic,
-  validate_home_url, AccountBotState,
+  effective_proxy, validate_home_url, AccountBotState,
   AccountPageError, AccountProxyState, AutoApproveLogEntry, BackupPayload, CookieSpec, DownloadItemRecord,
   ExternalAgentRecord, GroupChatAttachment, GroupChatMessage, GroupChatRecord, GroupMemberRole,
   GroupQuoteRef, GroupSharedSkill, ManagerSnapshot, MemberKey, MuseAccountRecord, MuseStoreFile,
@@ -138,6 +138,46 @@ fn is_safe_account_id(id: &str) -> bool {
     && id
       .bytes()
       .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Parse a multi-select export request's account id list. Empty,
+/// malformed or unsafe ids are an error, never a silent export-all.
+fn parse_selected_account_ids(raw: &Value) -> Result<Vec<String>, String> {
+  let arr = raw
+    .as_array()
+    .ok_or_else(|| "No accounts selected".to_string())?;
+  let mut ids: Vec<String> = Vec::new();
+  for item in arr {
+    let id = item
+      .as_str()
+      .filter(|s| !s.is_empty())
+      .ok_or_else(|| "No accounts selected".to_string())?;
+    if !is_safe_account_id(id) {
+      return Err("Invalid account ID".into());
+    }
+    if !ids.iter().any(|x| x == id) {
+      ids.push(id.to_string());
+    }
+  }
+  if ids.is_empty() {
+    return Err("No accounts selected".into());
+  }
+  Ok(ids)
+}
+
+/// UTC ISO-8601 stamp + yyyy-MM-dd for plain-backup file naming,
+/// matching the macOS plain cookie backup shape.
+fn utc_stamp_and_day() -> (String, String) {
+  let dt = OffsetDateTime::now_utc();
+  let day = format!("{:04}-{:02}-{:02}", dt.year(), dt.month() as u8, dt.day());
+  let stamp = format!(
+    "{}T{:02}:{:02}:{:02}Z",
+    day,
+    dt.hour(),
+    dt.minute(),
+    dt.second()
+  );
+  (stamp, day)
 }
 
 fn remap_member_key_account_id(mk: &mut MemberKey, remapped: &HashMap<String, String>) {
@@ -514,21 +554,56 @@ impl AppManager {
 
   /// Badge state per proxied account (macOS parity): a stored state
   /// is trusted only while its label matches the saved proxy.
+  /// Effective proxy (own wins, else desktop global, else direct)
+  /// for an account under the current settings.
+  fn eff_proxy_locked(
+    st: &InnerState,
+    acc: &MuseAccountRecord,
+  ) -> Option<(String, &'static str)> {
+    effective_proxy(
+      acc.proxy_url.as_deref(),
+      st.store.settings.global_proxy_url.as_deref(),
+    )
+  }
+
+  fn proxy_source_label(source: Option<&str>) -> &'static str {
+    if source == Some("global") {
+      "Global proxy"
+    } else {
+      "Account proxy"
+    }
+  }
+
+  fn proxy_fix_hint(source: Option<&str>) -> &'static str {
+    if source == Some("global") {
+      "Fix or clear it in Settings → Global proxy."
+    } else {
+      "Fix it in Configure."
+    }
+  }
+
+  fn is_proxy_error_message(msg: &str) -> bool {
+    msg.starts_with("Proxy")
+      || msg.starts_with("Global proxy")
+      || msg.starts_with("Account proxy")
+  }
+
   fn current_proxy_states_locked(st: &InnerState) -> Vec<AccountProxyState> {
     st.store
       .accounts
       .iter()
       .filter_map(|acc| {
-        let proxy_url = acc.proxy_url.as_deref().filter(|s| !s.trim().is_empty())?;
-        let label = masked_proxy_label(Some(proxy_url));
+        let (proxy_url, source) = Self::eff_proxy_locked(st, acc)?;
+        let label = masked_proxy_label(Some(&proxy_url));
         if let Some(stored) = st.proxy_states.get(&acc.id) {
-          if stored.label == label {
+          if stored.label == label && stored.source.as_deref() == Some(source) {
             return Some(stored.clone());
           }
         }
         Some(AccountProxyState {
           account_id: acc.id.clone(),
           state: if st.warm_pool.contains_key(&acc.id) { "on" } else { "saved" }.into(),
+          source: Some(source.into()),
           label,
           exit_ip: None,
           message: None,
@@ -547,7 +622,7 @@ impl AppManager {
     let Some(acc) = st.store.accounts.iter().find(|a| a.id == account_id) else {
       return;
     };
-    let Some(proxy_url) = acc.proxy_url.clone().filter(|s| !s.trim().is_empty()) else {
+    let Some((proxy_url, source)) = Self::eff_proxy_locked(st, acc) else {
       st.proxy_states.remove(account_id);
       return;
     };
@@ -556,6 +631,7 @@ impl AppManager {
       AccountProxyState {
         account_id: account_id.into(),
         state: state.into(),
+        source: Some(source.into()),
         label: masked_proxy_label(Some(&proxy_url)),
         exit_ip,
         message,
@@ -900,13 +976,10 @@ impl AppManager {
     dl_dir.join(ts_name)
   }
 
-  fn normalized_proxy_key(acc: &MuseAccountRecord) -> String {
-    acc
-      .proxy_url
-      .as_deref()
-      .unwrap_or("")
-      .trim()
-      .to_lowercase()
+  fn normalized_proxy_key(st: &InnerState, acc: &MuseAccountRecord) -> String {
+    Self::eff_proxy_locked(st, acc)
+      .map(|(url, _)| url.trim().to_lowercase())
+      .unwrap_or_default()
   }
 
   fn effective_warm_limit(st: &InnerState) -> usize {
@@ -990,7 +1063,7 @@ impl AppManager {
       return;
     };
     let limit = Self::effective_warm_limit(st);
-    let tp = Self::normalized_proxy_key(&target);
+    let tp = Self::normalized_proxy_key(st, &target);
     let extra = if reserving && !st.warm_pool.contains_key(target_id) {
       1
     } else {
@@ -1005,7 +1078,7 @@ impl AppManager {
             .accounts
             .iter()
             .find(|a| &a.id == *id)
-            .map(Self::normalized_proxy_key)
+            .map(|a| Self::normalized_proxy_key(st, a))
             .unwrap_or_default()
             == tp
         })
@@ -1058,9 +1131,15 @@ impl AppManager {
     self: &Arc<Self>,
     acc: &MuseAccountRecord,
   ) -> Result<Option<String>, String> {
-    let Some(px) = acc.proxy_url.as_deref().map(str::trim).filter(|v| !v.is_empty()) else {
+    let global = {
+      let st = self.inner.lock().await;
+      st.store.settings.global_proxy_url.clone()
+    };
+    let Some((px, _source)) = effective_proxy(acc.proxy_url.as_deref(), global.as_deref())
+    else {
       return Ok(None);
     };
+    let px = px.as_str();
     if let Some(upstream) = parse_authenticated_upstream(px) {
       let key = px.to_string();
       let existing = {
@@ -1185,16 +1264,20 @@ impl AppManager {
     account_id: &str,
     announce: bool,
   ) -> Value {
-    let acc = {
+    let (acc, global_proxy_url) = {
       let st = self.inner.lock().await;
-      st.store.accounts.iter().find(|a| a.id == account_id).cloned()
+      (
+        st.store.accounts.iter().find(|a| a.id == account_id).cloned(),
+        st.store.settings.global_proxy_url.clone(),
+      )
     };
     let Some(acc) = acc else {
       return json!({"ok": false, "state": "error", "label": "", "exitIp": null,
                     "expectedIp": null, "message": "Account not found"});
     };
-    let label = masked_proxy_label(acc.proxy_url.as_deref());
-    let Some(proxy_url) = acc.proxy_url.clone().filter(|s| !s.trim().is_empty()) else {
+    let eff = effective_proxy(acc.proxy_url.as_deref(), global_proxy_url.as_deref());
+    let label = masked_proxy_label(eff.as_ref().map(|(u, _)| u.as_str()));
+    let Some((proxy_url, source)) = eff else {
       let ip = self.probe_exit_ip_in_container(app, &acc).await;
       let linux_clear_pending = {
         let st = self.inner.lock().await;
@@ -1223,7 +1306,7 @@ impl AppManager {
         drop(st);
         self.emit_snapshot(app).await;
       }
-      return json!({"ok": ip.is_some(), "state": "off", "label": label,
+      return json!({"ok": ip.is_some(), "state": "off", "source": null, "label": label,
                     "exitIp": ip, "expectedIp": null, "message": message});
     };
     {
@@ -1241,12 +1324,14 @@ impl AppManager {
       fetch_exit_ip(Some(&proxy_url)),
       self.probe_exit_ip_in_container(app, &acc)
     );
+    let src_label = Self::proxy_source_label(Some(source));
+    let fix_hint = Self::proxy_fix_hint(Some(source));
     let (ok, state, message) = match (&expected, &container_ip) {
       (Some(e), Some(c)) if e == c => (
         true,
         "active",
         format!(
-          "Proxy active for \"{}\" · {label} · exit IP {c}",
+          "{src_label} active for \"{}\" · {label} · exit IP {c}",
           acc.alias
         ),
       ),
@@ -1254,7 +1339,7 @@ impl AppManager {
         false,
         "mismatch",
         format!(
-          "Proxy NOT in effect for \"{}\": exit IP inside the account is {c}, but the proxy exit is {e}. Re-save the proxy; if it persists, restart the app and report it.",
+          "{src_label} NOT in effect for \"{}\": exit IP inside the account is {c}, but the proxy exit is {e}. Re-save the proxy; if it persists, restart the app and report it.",
           acc.alias
         ),
       ),
@@ -1262,7 +1347,7 @@ impl AppManager {
         false,
         "error",
         format!(
-          "Proxy error · {label} — the proxy itself is unreachable from the app, so \"{}\" cannot load through it (no fallback to your real IP).{}",
+          "{src_label} error · {label} — the proxy itself is unreachable from the app, so \"{}\" cannot load through it (no fallback to your real IP). {fix_hint}{}",
           acc.alias,
           if proxy_has_credentials(&proxy_url) {
             " Authenticated proxies run through a local loopback relay in SwitchShelf; check the proxy host, port and credentials."
@@ -1275,7 +1360,7 @@ impl AppManager {
         false,
         "error",
         format!(
-          "Proxy error · {label} — the account container could not load through the proxy (no fallback to your real IP).{}",
+          "{src_label} error · {label} — the account container could not load through the proxy (no fallback to your real IP). {fix_hint}{}",
           if proxy_has_credentials(&proxy_url) {
             " Authenticated proxies run through a local loopback relay in SwitchShelf; check the proxy, then re-save."
           } else {
@@ -1290,7 +1375,7 @@ impl AppManager {
         if st
           .account_errors
           .get(account_id)
-          .map(|e| e.starts_with("Proxy"))
+          .map(|e| Self::is_proxy_error_message(e))
           .unwrap_or(false)
         {
           st.account_errors.remove(account_id);
@@ -1310,7 +1395,7 @@ impl AppManager {
       }
     }
     self.emit_snapshot(app).await;
-    json!({"ok": ok, "state": state, "label": label, "exitIp": container_ip,
+    json!({"ok": ok, "state": state, "source": source, "label": label, "exitIp": container_ip,
            "expectedIp": expected, "message": message})
   }
 
@@ -1320,7 +1405,7 @@ impl AppManager {
     account_id: &str,
     foreground: bool,
   ) -> Result<String, String> {
-    let (stale_label, stale_had_proxy, acc, profile_dir, sidebar_collapsed, mini_mode, measured_layout) = {
+    let (stale_label, stale_had_proxy, acc, eff_proxy, profile_dir, sidebar_collapsed, mini_mode, measured_layout) = {
       let mut st = self.inner.lock().await;
       let acc = st
         .store
@@ -1331,8 +1416,9 @@ impl AppManager {
         .ok_or_else(|| "Account not found".to_string())?;
       let mut stale_label: Option<String> = None;
       let mut stale_had_proxy = false;
+      let eff_proxy = Self::eff_proxy_locked(&st, &acc).map(|(u, _)| u);
       let proxy_mismatch = st.warm_pool.get(account_id).map(|e| {
-        e.applied_proxy_url != acc.proxy_url
+        e.applied_proxy_url != eff_proxy
           || e.applied_service_id != acc.service_id
           || e.applied_home_url != acc.home_url_or_default()
       });
@@ -1391,7 +1477,7 @@ impl AppManager {
       }
       let prof = safe_profile_dir(&st.user_data_dir, &acc.id)?;
       let _ = fs::create_dir_all(&prof);
-      (stale_label, stale_had_proxy, acc, prof, st.sidebar_collapsed, st.mini_mode, st.measured_layout)
+      (stale_label, stale_had_proxy, acc, eff_proxy, prof, st.sidebar_collapsed, st.mini_mode, st.measured_layout)
     };
     if let Some(stale) = &stale_label {
       if let Some(wv) = app.get_webview(stale) {
@@ -1476,8 +1562,22 @@ impl AppManager {
         }
         Err(_) => {
           let msg = format!(
-            "Proxy error · {} — the saved proxy could not be started, so the account was not opened direct. Fix it in Configure.",
-            masked_proxy_label(acc.proxy_url.as_deref())
+            "{} error · {} — the saved proxy could not be started, so the account was not opened direct. {}",
+            Self::proxy_source_label(
+              if acc.proxy_url.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+                Some("account")
+              } else {
+                Some("global")
+              }
+            ),
+            masked_proxy_label(eff_proxy.as_deref()),
+            Self::proxy_fix_hint(
+              if acc.proxy_url.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+                Some("account")
+              } else {
+                Some("global")
+              }
+            )
           );
           {
             let mut st = self.inner.lock().await;
@@ -1490,9 +1590,16 @@ impl AppManager {
       },
       Ok(None) => {}
       Err(reason) => {
+        let src = if acc.proxy_url.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+          Some("account")
+        } else {
+          Some("global")
+        };
         let msg = format!(
-          "Proxy error · {} — {reason}, so the account was not opened direct. Fix it in Configure.",
-          masked_proxy_label(acc.proxy_url.as_deref())
+          "{} error · {} — {reason}, so the account was not opened direct. {}",
+          Self::proxy_source_label(src),
+          masked_proxy_label(eff_proxy.as_deref()),
+          Self::proxy_fix_hint(src)
         );
         {
           let mut st = self.inner.lock().await;
@@ -1531,7 +1638,7 @@ impl AppManager {
               .unwrap_or(false);
             if !auth_blocked {
               if let Some(err) = st.account_errors.get(&aid).cloned() {
-                if err.starts_with("Proxy error") {
+                if Self::is_proxy_error_message(&err) {
                   st.account_errors.remove(&aid);
                 }
               }
@@ -1569,7 +1676,7 @@ impl AppManager {
           ready: false,
           is_foreground: foreground,
           last_used_ms: now_ms(),
-          applied_proxy_url: acc.proxy_url.clone(),
+          applied_proxy_url: eff_proxy.clone(),
           applied_service_id: acc.service_id.clone(),
           applied_home_url: acc.home_url_or_default(),
         },
@@ -1581,9 +1688,7 @@ impl AppManager {
       // different proxy does overwrite the settings.
       let _ = stale_had_proxy;
       #[cfg(target_os = "linux")]
-      if stale_had_proxy
-        && acc.proxy_url.as_deref().map(|v| v.trim().is_empty()).unwrap_or(true)
-      {
+      if stale_had_proxy && eff_proxy.is_none() {
         st.account_errors.insert(
           acc.id.clone(),
           "Proxy warning · proxy cleared, but on Linux the old proxy stays in effect for this account until you restart SwitchShelf (WebKitGTK keeps the account's network context alive).".into(),
@@ -1875,7 +1980,7 @@ impl AppManager {
       } else if !st
         .account_errors
         .get(account_id)
-        .map(|e| e.starts_with("Proxy"))
+        .map(|e| Self::is_proxy_error_message(e))
         .unwrap_or(false)
         && st.account_errors.remove(account_id).is_some()
       {
@@ -2904,10 +3009,12 @@ impl AppManager {
           if arg0.get("proxyUrl").is_some() {
             let np = normalize_account_proxy(arg0.get("proxyUrl").and_then(|v| v.as_str()))?;
             if st.store.accounts[idx].proxy_url != np {
-              let still_needs_relay = np
-                .as_deref()
-                .and_then(parse_authenticated_upstream)
-                .is_some();
+              let still_needs_relay = effective_proxy(
+                np.as_deref(),
+                st.store.settings.global_proxy_url.as_deref(),
+              )
+              .map(|(u, _)| parse_authenticated_upstream(&u).is_some())
+              .unwrap_or(false);
               if !still_needs_relay {
                 if let Some(relay) = st.proxy_relays.remove(&id) {
                   relay.stop();
@@ -2955,8 +3062,11 @@ impl AppManager {
           }
           if proxy_changed {
             let alias = st.store.accounts[idx].alias.clone();
-            match st.store.accounts[idx].proxy_url.clone() {
-              Some(px) => {
+            // Effective route after the edit: clearing the account
+            // proxy while a global proxy exists falls back to the
+            // global route, never silently to direct.
+            match Self::eff_proxy_locked(&st, &st.store.accounts[idx].clone()) {
+              Some((px, source)) => {
                 Self::set_proxy_state_locked(
                   &mut st,
                   &id,
@@ -2964,10 +3074,17 @@ impl AppManager {
                   None,
                   Some("Applying proxy and reloading the account…".into()),
                 );
-                st.notice = Some(format!(
-                  "Proxy saved for \"{alias}\" ({}) — reloading the account through it now; no app restart needed. Checking the exit IP inside the account…",
-                  masked_proxy_label(Some(&px))
-                ));
+                st.notice = Some(if source == "account" {
+                  format!(
+                    "Account proxy saved for \"{alias}\" ({}) — reloading the account through it now; no app restart needed. Checking the exit IP inside the account…",
+                    masked_proxy_label(Some(&px))
+                  )
+                } else {
+                  format!(
+                    "Account proxy cleared for \"{alias}\" — now using the global proxy ({}); reloading the account through it now. Checking the exit IP inside the account…",
+                    masked_proxy_label(Some(&px))
+                  )
+                });
               }
               None => {
                 st.proxy_states.remove(&id);
@@ -2997,7 +3114,7 @@ impl AppManager {
             if st
               .account_errors
               .get(&id)
-              .map(|e| e.starts_with("Proxy error"))
+              .map(|e| Self::is_proxy_error_message(e))
               .unwrap_or(false)
             {
               st.account_errors.remove(&id);
@@ -3014,16 +3131,15 @@ impl AppManager {
           let is_fg = self.inner.lock().await.active_account_id.as_deref() == Some(id.as_str());
           let _ = self.ensure_account_view(app, &id, is_fg).await;
           if proxy_changed {
-            let has_proxy = self
-              .inner
-              .lock()
-              .await
-              .store
-              .accounts
-              .iter()
-              .find(|a| a.id == id)
-              .map(|a| a.proxy_url.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false))
-              .unwrap_or(false);
+            let has_proxy = {
+              let st = self.inner.lock().await;
+              st.store
+                .accounts
+                .iter()
+                .find(|a| a.id == id)
+                .map(|a| Self::eff_proxy_locked(&st, a).is_some())
+                .unwrap_or(false)
+            };
             if has_proxy {
               let mgr = Arc::clone(self);
               let app_c = app.clone();
@@ -4459,6 +4575,19 @@ impl AppManager {
       }
 
       "updateSettings" => {
+        // Validate the global proxy before mutating anything: an
+        // invalid value fails the whole save, never half-applies
+        // and never silently falls back to direct.
+        let global_proxy_patch: Option<Option<String>> =
+          if arg0.get("globalProxyUrl").is_some() {
+            Some(normalize_account_proxy(
+              arg0.get("globalProxyUrl").and_then(|v| v.as_str()),
+            )?)
+          } else {
+            None
+          };
+        let mut global_reopen: Vec<(String, bool)> = Vec::new();
+        let mut global_changed_to: Option<Option<String>> = None;
         {
           let mut st = self.inner.lock().await;
           if let Some(t) = arg0.get("theme").and_then(|v| v.as_str()) {
@@ -4498,6 +4627,127 @@ impl AppManager {
           }
           if let Some(acu) = arg0.get("autoCheckUpdates").and_then(|v| v.as_bool()) {
             st.store.settings.auto_check_updates = acu;
+          }
+          if let Some(next_global) = global_proxy_patch {
+            if next_global != st.store.settings.global_proxy_url {
+              let old_global = st.store.settings.global_proxy_url.clone();
+              st.store.settings.global_proxy_url = next_global.clone();
+              // Only accounts without their own proxy are affected;
+              // own-proxy accounts keep route and open views.
+              let affected: Vec<String> = st
+                .store
+                .accounts
+                .iter()
+                .filter(|a| {
+                  a.proxy_url
+                    .as_deref()
+                    .map(|s| s.trim().is_empty())
+                    .unwrap_or(true)
+                })
+                .map(|a| a.id.clone())
+                .collect();
+              let still_needs_relay = next_global
+                .as_deref()
+                .and_then(parse_authenticated_upstream)
+                .is_some();
+              for aid in &affected {
+                st.proxy_states.remove(aid);
+                if st
+                  .account_errors
+                  .get(aid)
+                  .map(|e| Self::is_proxy_error_message(e))
+                  .unwrap_or(false)
+                {
+                  st.account_errors.remove(aid);
+                }
+                if !still_needs_relay {
+                  if let Some(relay) = st.proxy_relays.remove(aid) {
+                    relay.stop();
+                  }
+                }
+                let foreground = st.active_account_id.as_deref() == Some(aid.as_str())
+                  || st.split_secondary_account_id.as_deref() == Some(aid.as_str());
+                let auto_approve = st
+                  .store
+                  .accounts
+                  .iter()
+                  .find(|a| &a.id == aid)
+                  .map(|a| a.auto_approve_on())
+                  .unwrap_or(false);
+                if let Some(rem) = st.warm_pool.remove(aid) {
+                  if let Some(wv) = app.get_webview(&rem.webview_label) {
+                    let _ = wv.close();
+                  }
+                  global_reopen.push((aid.clone(), foreground));
+                } else if foreground || auto_approve {
+                  global_reopen.push((aid.clone(), foreground));
+                }
+                if next_global.is_some()
+                  && global_reopen.iter().any(|(id, _)| id == aid)
+                {
+                  Self::set_proxy_state_locked(
+                    &mut st,
+                    aid,
+                    "applying",
+                    None,
+                    Some("Applying global proxy and reloading the account…".into()),
+                  );
+                }
+                #[cfg(target_os = "linux")]
+                if next_global.is_none()
+                  && old_global.is_some()
+                  && global_reopen.iter().any(|(id, _)| id == aid)
+                {
+                  // WebKitGTK keeps the account network context (and
+                  // its proxy) alive for the app lifetime; clearing
+                  // fully takes effect on restart. Stated, not hidden.
+                  st.account_errors.insert(
+                    aid.clone(),
+                    "Proxy warning · global proxy cleared, but on Linux the old proxy stays in effect for this account until you restart SwitchShelf (WebKitGTK keeps the account's network context alive).".into(),
+                  );
+                }
+              }
+              st.notice = Some(match &next_global {
+                Some(gp) => format!(
+                  "Global proxy saved ({}) — {} account(s) without their own proxy now use it; open accounts are reloading through it, accounts with their own proxy are untouched.",
+                  masked_proxy_label(Some(gp)),
+                  affected.len()
+                ),
+                None => {
+                  #[cfg(target_os = "linux")]
+                  {
+                    "Global proxy cleared — on Linux it stays in effect for open accounts until you restart SwitchShelf, then accounts without their own proxy use your normal connection.".to_string()
+                  }
+                  #[cfg(not(target_os = "linux"))]
+                  {
+                    format!(
+                      "Global proxy cleared — {} account(s) without their own proxy are back to direct / system; open accounts are reloading.",
+                      affected.len()
+                    )
+                  }
+                }
+              });
+              let _ = old_global;
+              global_changed_to = Some(next_global);
+            }
+          }
+        }
+        if global_changed_to.is_some() && !global_reopen.is_empty() {
+          // Let closed WebView2 environments (old --proxy-server,
+          // same profile folders) release before recreating.
+          tokio::time::sleep(Duration::from_millis(400)).await;
+          for (aid, foreground) in &global_reopen {
+            let _ = self.ensure_account_view(app, aid, *foreground).await;
+          }
+          if global_changed_to.as_ref().map(|g| g.is_some()).unwrap_or(false) {
+            for (aid, _) in &global_reopen {
+              let mgr = Arc::clone(self);
+              let app_c = app.clone();
+              let aid_c = aid.clone();
+              tauri::async_runtime::spawn(async move {
+                mgr.verify_proxy_exit(&app_c, &aid_c, false).await;
+              });
+            }
           }
         }
         self.sync_plugins_to_all(app).await;
@@ -4586,6 +4836,58 @@ impl AppManager {
           }));
         }
         Ok(json!({ "savedPath": Value::Null, "accountCount": env.summary.account_count, "cookieAccountCount": env.summary.cookie_account_count }))
+      }
+
+      "exportSelectedEncryptedBackup" => {
+        let pass = arg0.as_str().unwrap_or("");
+        let ids = parse_selected_account_ids(&arg1)?;
+        let payload = self.build_selected_backup_payload(app, &ids).await?;
+        let env = encrypt_backup_payload(&payload, pass)?;
+        if let Some(path) = rfd::FileDialog::new()
+          .set_file_name("switchshelf-selected-backup.musebackup")
+          .save_file()
+        {
+          fs::write(&path, serde_json::to_string_pretty(&env).unwrap()).map_err(|e| e.to_string())?;
+          {
+            let mut st = self.inner.lock().await;
+            st.notice = Some(format!(
+              "Exported {} selected account(s) (encrypted)",
+              env.summary.account_count
+            ));
+          }
+          self.emit_snapshot(app).await;
+          return Ok(json!({
+            "savedPath": path.to_string_lossy(),
+            "accountCount": env.summary.account_count,
+            "cookieAccountCount": env.summary.cookie_account_count
+          }));
+        }
+        Ok(json!({ "savedPath": Value::Null, "accountCount": env.summary.account_count, "cookieAccountCount": env.summary.cookie_account_count }))
+      }
+
+      "exportAllCookies" => {
+        let accounts = {
+          let st = self.inner.lock().await;
+          st.store.accounts.clone()
+        };
+        let (_, day) = utc_stamp_and_day();
+        self
+          .export_plain_cookies_file(app, &accounts, &format!("switchshelf-cookies-{day}.json"), false)
+          .await
+      }
+
+      "exportSelectedCookies" => {
+        let ids = parse_selected_account_ids(&arg0)?;
+        let accounts = self.selected_accounts(&ids).await?;
+        let (_, day) = utc_stamp_and_day();
+        self
+          .export_plain_cookies_file(
+            app,
+            &accounts,
+            &format!("switchshelf-selected-cookies-{day}.json"),
+            true,
+          )
+          .await
       }
 
       "importEncryptedBackup" => {
@@ -4917,13 +5219,35 @@ impl AppManager {
     cands.first().map(|(a, _)| a.id.clone())
   }
 
-  async fn build_backup_payload(self: &Arc<Self>, app: &AppHandle) -> BackupPayload {
-    let accounts = {
-      let st = self.inner.lock().await;
-      st.store.accounts.clone()
-    };
+  /// Resolve a multi-select export request to accounts in store order.
+  /// Unknown ids are an error, never a silent export-all.
+  async fn selected_accounts(
+    &self,
+    ids: &[String],
+  ) -> Result<Vec<MuseAccountRecord>, String> {
+    let st = self.inner.lock().await;
+    let found: Vec<MuseAccountRecord> = st
+      .store
+      .accounts
+      .iter()
+      .filter(|a| ids.iter().any(|id| id == &a.id))
+      .cloned()
+      .collect();
+    if found.len() != ids.len() {
+      return Err(
+        "A selected account no longer exists; refresh the selection and try again".into(),
+      );
+    }
+    Ok(found)
+  }
+
+  async fn collect_account_cookies(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    accounts: &[MuseAccountRecord],
+  ) -> HashMap<String, Vec<CookieSpec>> {
     let mut account_cookies: HashMap<String, Vec<CookieSpec>> = HashMap::new();
-    for acc in &accounts {
+    for acc in accounts {
       let already_warm = {
         let st = self.inner.lock().await;
         st.warm_pool.contains_key(&acc.id)
@@ -4936,6 +5260,129 @@ impl AppManager {
         account_cookies.insert(acc.id.clone(), specs);
       }
     }
+    account_cookies
+  }
+
+  /// Same BackupPayload format as the full backup (existing importers
+  /// read it unchanged), but ONLY the selected accounts: no group
+  /// chats/skills/plugins/prompts, and proxy + auto-approve excluded.
+  async fn build_selected_backup_payload(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    ids: &[String],
+  ) -> Result<BackupPayload, String> {
+    let mut accounts = self.selected_accounts(ids).await?;
+    let account_cookies = self.collect_account_cookies(app, &accounts).await;
+    for acc in &mut accounts {
+      acc.set_auto_approve_mode("off");
+      acc.proxy_url = None;
+    }
+    Ok(BackupPayload {
+      version: 1,
+      exported_at_ms: now_ms(),
+      accounts,
+      account_cookies,
+      group_chats: Vec::new(),
+      external_agents: Vec::new(),
+      quick_prompts: Vec::new(),
+      skills: Vec::new(),
+      plugins: Vec::new(),
+      site_adapter_overrides: Vec::new(),
+    })
+  }
+
+  /// Plain JSON cookie backup (macOS PlainCookieBackup shape:
+  /// app/version/exportedAt/accounts[name,email?,cookies,serviceId,
+  /// homeUrl]) for exactly the given accounts.
+  async fn export_plain_cookies_file(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    accounts: &[MuseAccountRecord],
+    file_name: &str,
+    selected_only: bool,
+  ) -> Result<Value, String> {
+    let mut entries: Vec<Value> = Vec::new();
+    let mut total_cookies = 0usize;
+    for acc in accounts {
+      let already_warm = {
+        let st = self.inner.lock().await;
+        st.warm_pool.contains_key(&acc.id)
+      };
+      if !already_warm {
+        let _ = self.ensure_account_view(app, &acc.id, false).await;
+      }
+      let specs = self.export_cookies_native(app, &acc.id).await;
+      total_cookies += specs.len();
+      let mut entry = serde_json::Map::new();
+      entry.insert("name".into(), json!(acc.alias));
+      if let Some(email) = &acc.email {
+        entry.insert("email".into(), json!(email));
+      }
+      entry.insert(
+        "cookies".into(),
+        serde_json::to_value(&specs).map_err(|e| e.to_string())?,
+      );
+      entry.insert("serviceId".into(), json!(acc.service_id));
+      entry.insert("homeUrl".into(), json!(acc.home_url));
+      entries.push(Value::Object(entry));
+    }
+    let (stamp, _) = utc_stamp_and_day();
+    let backup = json!({
+      "app": "SwitchShelf",
+      "version": 1,
+      "exportedAt": stamp,
+      "accounts": entries,
+    });
+    if let Some(path) = rfd::FileDialog::new()
+      .add_filter("JSON", &["json"])
+      .set_file_name(file_name)
+      .save_file()
+    {
+      fs::write(
+        &path,
+        serde_json::to_string_pretty(&backup).map_err(|e| e.to_string())?,
+      )
+      .map_err(|e| e.to_string())?;
+      // Plain JSON holds full login sessions: owner-only on Unix.
+      #[cfg(unix)]
+      {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+      }
+      {
+        let mut st = self.inner.lock().await;
+        st.notice = Some(if selected_only {
+          format!(
+            "Exported {total_cookies} cookies from {} selected account(s)",
+            accounts.len()
+          )
+        } else {
+          format!(
+            "Exported {total_cookies} cookies from {} accounts",
+            accounts.len()
+          )
+        });
+      }
+      self.emit_snapshot(app).await;
+      return Ok(json!({
+        "savedPath": path.to_string_lossy(),
+        "accountCount": accounts.len(),
+        "cookieCount": total_cookies
+      }));
+    }
+    Ok(json!({
+      "savedPath": Value::Null,
+      "accountCount": accounts.len(),
+      "cookieCount": total_cookies
+    }))
+  }
+
+  async fn build_backup_payload(self: &Arc<Self>, app: &AppHandle) -> BackupPayload {
+    let accounts = {
+      let st = self.inner.lock().await;
+      st.store.accounts.clone()
+    };
+    let account_cookies = self.collect_account_cookies(app, &accounts).await;
     let st = self.inner.lock().await;
     // Auto-approve is a local per-device opt-in: never carried by a
     // backup/sync payload.

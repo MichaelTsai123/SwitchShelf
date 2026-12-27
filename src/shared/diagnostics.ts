@@ -1,4 +1,5 @@
 import type { AccountPageError, ManagerSnapshot, MuseAccountRecord } from "./types.js";
+import { effectiveProxy } from "./account-network.js";
 
 export interface RedactedProxyShape {
   configured: boolean;
@@ -137,6 +138,12 @@ export function buildRedactedDiagnostics(params: {
     extraUsedPercent: acc.quotaDetail?.extraUsedPercent ?? null,
     hasLastSync: Boolean(acc.lastSyncedAtMs),
     proxy: describeProxyShape(acc.proxyUrl),
+    // Effective route after global-proxy inheritance; shape only,
+    // credentials never leave describeProxyShape.
+    proxySource: effectiveProxy(acc.proxyUrl, st?.globalProxyUrl)?.source ?? null,
+    effectiveProxy: describeProxyShape(
+      effectiveProxy(acc.proxyUrl, st?.globalProxyUrl)?.url
+    ),
   }));
 
   const accountErrors = (snap?.accountErrors || []).map((e: AccountPageError) => ({
@@ -175,6 +182,9 @@ export function buildRedactedDiagnostics(params: {
           silentSyncIntervalMins: st.silentSyncIntervalMins,
           autoApprove: st.autoApprove,
           webdavConfigured: Boolean(st.webdav?.url && st.webdav.url.trim()),
+          // Redacted shape only (protocol/host/port/hasAuth) — the
+          // global proxy URL and its credentials are never exported.
+          globalProxy: describeProxyShape(st.globalProxyUrl),
           relayEnabled: Boolean(st.relay?.enabled),
           relayMode: st.relay?.relayUrl?.trim() ? "remote" : "lan",
         }

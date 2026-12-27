@@ -167,11 +167,22 @@ object EncryptedBackup {
 
     // ---- Payload build (Android store -> desktop BackupPayload) ----
 
-    fun buildPayload(store: AppStore, includeGroups: Boolean): JSONObject {
+    /**
+     * [onlyIds] null = every account (Settings export). Select-mode
+     * export passes the selected ids: only those accounts (and
+     * their cookies) are written, and a group chat is included
+     * only when every member is selected, so an unselected
+     * account's id/name/messages never leak into the file.
+     */
+    fun buildPayload(
+        store: AppStore, includeGroups: Boolean,
+        onlyIds: Set<String>? = null
+    ): JSONObject {
         val now = System.currentTimeMillis()
         val accounts = JSONArray()
         val cookieMap = JSONObject()
         for (acc in store.accounts) {
+            if (onlyIds != null && acc.id !in onlyIds) continue
             val o = JSONObject()
             o.put("id", acc.id)
             o.put("alias", acc.name)
@@ -216,7 +227,12 @@ object EncryptedBackup {
         payload.put("accounts", accounts)
         payload.put("accountCookies", cookieMap)
         payload.put("groupChats", JSONArray().also { arr ->
-            if (includeGroups) store.groups.forEach { arr.put(groupToJson(it)) }
+            if (includeGroups) store.groups
+                .filter { g ->
+                    onlyIds == null || (g.members.isNotEmpty() &&
+                        g.members.all { it.accountId in onlyIds })
+                }
+                .forEach { arr.put(groupToJson(it)) }
         })
         payload.put("externalAgents", JSONArray())
         payload.put("skills", JSONArray())

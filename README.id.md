@@ -66,12 +66,28 @@ memeriksa hasil kerja Muse), bukan halaman mobile yang dipangkas.
   Parallel / Review / A2A, role, konteks bersama, auto-select `@Muse`,
   compare/adopt.
 - **Proxy per akun** — HTTP/SOCKS5 dengan auth username/password di desktop,
-  iOS, dan Android, fail-closed, dengan badge "Proxy active" yang terlihat,
-  exit IP, dan Check IP.
+  iOS, dan Android, fail-closed, dengan badge yang terlihat, exit IP, dan
+  Cek IP.
+- **Proxy global (desktop)** — Pengaturan → Proxy global mengatur satu
+  proxy HTTP/SOCKS5 (username/password didukung, kredensial ditampilkan
+  tersamar) untuk semua akun yang tidak punya proxy sendiri. Proxy akun
+  sendiri selalu menang; tanpa proxy global, akun kosong tetap langsung /
+  ikut sistem seperti sebelumnya. Simpan langsung berlaku — akun terbuka
+  tanpa proxy sendiri dimuat ulang lewat proxy ini, akun dengan proxy
+  sendiri tidak disentuh — dan proxy global yang mati/tidak valid gagal
+  tertutup dengan badge error, bukan diam-diam memakai IP aslimu. Badge,
+  health check, dan Cek IP memberi label sumbernya ("Proxy global" vs
+  "Proxy akun") beserta IP keluar terverifikasi. Hanya lokal di perangkat:
+  tidak ikut backup, sinkronisasi, maupun ekspor. Catatan Linux: mengganti
+  proxy global langsung berlaku, tapi menghapusnya baru berlaku penuh
+  setelah SwitchShelf di-restart.
 - **Auto-approve (opt-in, per akun)** — OFF / Filtered / Full. Filtered
   menyetujui prompt publish/upload rutin; prompt pembayaran, password,
   hapus murni, dan email ke orang selalu manual. **"Always allow" tidak
   pernah di-auto-click, di mode apa pun.**
+- **Pilih akun untuk export atau hapus** — Select / Select all di desktop
+  (Dashboard dan sidebar), iOS, dan Android; export hanya akun terpilih
+  sebagai `.musebackup` terenkripsi atau JSON biasa, atau hapus bersama.
 - **Backup & sinkronisasi lintas platform** — `.musebackup` terenkripsi
   (PBKDF2-SHA256 + AES-256-GCM, termasuk grup chat), export/import cookie
   biasa, dan sinkronisasi WebDAV terenkripsi. File backup pada dasarnya

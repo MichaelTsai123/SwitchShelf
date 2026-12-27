@@ -321,7 +321,11 @@ struct AddAccountView: View {
         } header: {
             Text(L("Dedicated proxy (optional)"))
         } footer: {
-            Text(L("Leave empty for your normal connection. Accepts http:// or socks5:// with user:pass@host:port, or host:port:user:pass. It applies to the account created here; a multi-account backup file keeps each account proxy-free, set them afterwards from the account card. Never use a free proxy for a logged-in account."))
+            if let global = store.globalProxy {
+                Text(String(format: L("Leave empty to use the global proxy (%@) from Settings. Fill this in only to give this account its own proxy, which then wins over the global one. Accepts http:// or socks5:// with user:pass@host:port, or host:port:user:pass. It applies to the account created here; a multi-account backup file keeps each account proxy-free (the global proxy still applies), set account proxies afterwards from the account card. Never use a free proxy for a logged-in account."), global.maskedUrlString))
+            } else {
+                Text(L("Leave empty for your normal connection (no global proxy is set in Settings). Accepts http:// or socks5:// with user:pass@host:port, or host:port:user:pass. It applies to the account created here; a multi-account backup file keeps each account proxy-free, set them afterwards from the account card. Never use a free proxy for a logged-in account."))
+            }
         }
     }
 

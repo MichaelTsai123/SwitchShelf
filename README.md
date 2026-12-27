@@ -78,12 +78,26 @@ Interface languages: **English and Bahasa Indonesia only**.
   mentions, Parallel / Review / A2A, roles, shared context, `@Muse`
   auto-select, compare/adopt.
 - **Per-account proxy** — HTTP/SOCKS5 with username/password auth on desktop,
-  iOS, and Android, fail-closed, with a visible "Proxy active" badge, exit IP,
-  and Check IP.
+  iOS, and Android, fail-closed, with a visible badge, exit IP, and Check IP.
+- **Global proxy (desktop)** — Settings → Global proxy sets one
+  HTTP/SOCKS5 proxy (username/password supported, credentials shown masked)
+  for every account that has no proxy of its own. An account's own proxy
+  always wins; with no global proxy, blank accounts stay direct / follow
+  the system as before. Saving applies immediately — open accounts without
+  their own proxy reload through it, own-proxy accounts are untouched — and
+  a dead/invalid global proxy fails closed with an error badge instead of
+  silently using your real IP. Badges, health check, and Check IP label the
+  source ("Global proxy" vs "Account proxy") with the verified exit IP.
+  Local to the device only: excluded from backups, sync, and exports.
+  Linux note: changing the global proxy applies immediately, but clearing
+  it only fully takes effect after restarting SwitchShelf.
 - **Auto-approve (opt-in, per account)** — OFF / Filtered / Full. Filtered
   approves routine publish/upload prompts; payment, password, pure-delete,
   and email-to-people prompts always stay manual. **"Always allow" is never
   auto-clicked, in any mode.**
+- **Select accounts to export or delete** — Select / Select all on desktop
+  (Dashboard and sidebar), iOS, and Android; export only the selected
+  accounts as encrypted `.musebackup` or plain JSON, or delete them together.
 - **Backup & sync that moves between platforms** — encrypted `.musebackup`
   (PBKDF2-SHA256 + AES-256-GCM, including group chats), plain cookie
   export/import, and encrypted WebDAV sync. A backup is effectively a full

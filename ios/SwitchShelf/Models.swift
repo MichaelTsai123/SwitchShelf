@@ -435,14 +435,45 @@ struct AccountProxySettings: Codable, Equatable {
         return "\(type.rawValue)://\(host.lowercased()):\(port)|\(username ?? "")"
     }
 
-    /// Short card indicator, desktop badge wording ("Dedicated
-    /// proxy") plus the endpoint so two accounts can be told apart.
-    /// Never includes the username or password.
-    var badgeText: String {
+    /// Short card indicator naming the SOURCE ("Account proxy" /
+    /// "Global proxy") plus the endpoint so two routes can be told
+    /// apart. Never includes the username or password.
+    func badgeText(source: ProxySource) -> String {
         if enabled {
-            return "\(L("Dedicated proxy")) · \(type.label) \(host):\(port)"
+            return "\(source.label) · \(type.label) \(host):\(port)"
         }
         return "\(L("Proxy off")) · \(type.label) \(host):\(port)"
+    }
+
+    /// This account's own proxy, labelled as such. Kept for the
+    /// configured-but-off state, where no route is in effect yet.
+    var badgeText: String { badgeText(source: .account) }
+
+    /// Endpoint for display in brackets, IPv6-safe.
+    var displayHost: String { host.contains(":") ? "[\(host)]" : host }
+
+    /// Masked URL for display: scheme, username and endpoint, with
+    /// the password replaced by bullets. The raw password is never
+    /// reconstructed for the UI.
+    var maskedUrlString: String {
+        if let username, !username.isEmpty {
+            return "\(type.rawValue)://\(username):••••@\(displayHost):\(port)"
+        }
+        return "\(type.rawValue)://\(displayHost):\(port)"
+    }
+
+    /// The `globalProxyUrl` value persisted locally (UserDefaults,
+    /// see GlobalProxyStore): scheme + username + endpoint, NO
+    /// password — that lives in the Keychain, exactly like an
+    /// account proxy password. URLComponents percent-encodes the
+    /// username so GlobalProxyStore.load() round-trips it.
+    var storedGlobalProxyUrl: String? {
+        var components = URLComponents()
+        components.scheme = type.rawValue
+        components.user = username
+        components.host = host
+        components.port = port
+        return components.url?.absoluteString
     }
 
     /// Field validation shared by the settings form and the paste
@@ -505,7 +536,10 @@ struct AccountProxySettings: Codable, Equatable {
     /// Returns the settings (enabled) and the password separately, so
     /// the caller can put the password in the Keychain and never in
     /// accounts.json. Nil when the text is none of those shapes.
-    static func parse(_ raw: String) -> (settings: AccountProxySettings, password: String?)? {
+    static func parse(
+        _ raw: String,
+        allowUsernameWithoutPassword: Bool = false
+    ) -> (settings: AccountProxySettings, password: String?)? {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.isEmpty { return nil }
 
@@ -524,7 +558,14 @@ struct AccountProxySettings: Codable, Equatable {
             // second decoding pass would corrupt a literal %.
             let username = components.user.flatMap { $0.isEmpty ? nil : $0 }
             let password = components.password.flatMap { $0.isEmpty ? nil : $0 }
-            if (username == nil) != (password == nil) { return nil }
+            // A username with no password is only acceptable when
+            // re-reading the stored globalProxyUrl, whose password
+            // was deliberately stripped into the Keychain. User
+            // input must always carry both or neither.
+            if password != nil && username == nil { return nil }
+            if username != nil && password == nil && !allowUsernameWithoutPassword {
+                return nil
+            }
             let settings = AccountProxySettings(
                 enabled: true, type: type, host: host, port: port, username: username)
             guard settings.validationError == nil else { return nil }
@@ -560,4 +601,77 @@ enum ProxyPasswordChange: Equatable {
     case keep
     case set(String)
     case remove
+}
+
+/// Where an account's effective route comes from. Every badge,
+/// Check IP result and health line names this, so a global route
+/// is never mistaken for the account's own proxy (or vice versa).
+enum ProxySource: Equatable {
+    case account
+    case global
+    case direct
+
+    var label: String {
+        switch self {
+        case .account: return L("Account proxy")
+        case .global: return L("Global proxy")
+        case .direct: return L("Direct (no proxy)")
+        }
+    }
+
+    /// Short capsule wording for the account card / grid / Monitor.
+    var badgeLabel: String {
+        switch self {
+        case .account: return L("ACCOUNT PROXY")
+        case .global: return L("GLOBAL PROXY")
+        case .direct: return L("Direct (no proxy)")
+        }
+    }
+}
+
+/// The route one account actually uses, resolved once so the web
+/// view, badges, Check IP and health check can never disagree:
+/// the account's own ACTIVE proxy wins; otherwise the global
+/// proxy (Settings) if set; otherwise direct. A configured-but-
+/// off (or malformed) account proxy does not block the global
+/// fallback — "blank / off uses global" is the stated rule, and
+/// there is no per-account direct exemption while a global proxy
+/// is set. `settings` is nil only for direct.
+struct EffectiveProxy: Equatable {
+    let settings: AccountProxySettings?
+    let source: ProxySource
+
+    /// Identity of the effective route for change detection,
+    /// source included: switching account→global at the same
+    /// endpoint still rebuilds the view, because the credential
+    /// source changed even though the endpoint did not.
+    var effectiveKey: String {
+        guard let settings, settings.isActive else { return "direct" }
+        return "\(source == .account ? "account" : "global"):\(settings.effectiveKey)"
+    }
+
+    /// "Account proxy · SOCKS5 host:port" / "Global proxy · …" /
+    /// "Direct (no proxy)". Never includes credentials.
+    var badgeText: String {
+        guard let settings, settings.isActive else {
+            return L("Direct (no proxy)")
+        }
+        return settings.badgeText(source: source)
+    }
+}
+
+extension MuseAccount {
+    /// This account's effective route given the saved global
+    /// proxy (nil when none is set). Pure: callers pass the global
+    /// settings they already hold (AccountStore) or just loaded
+    /// (GlobalProxyStore), so the priority rule lives in one place.
+    func effectiveProxy(global: AccountProxySettings?) -> EffectiveProxy {
+        if let proxy, proxy.isActive {
+            return EffectiveProxy(settings: proxy, source: .account)
+        }
+        if let global, global.isActive {
+            return EffectiveProxy(settings: global, source: .global)
+        }
+        return EffectiveProxy(settings: nil, source: .direct)
+    }
 }

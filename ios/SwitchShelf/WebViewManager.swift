@@ -170,17 +170,34 @@ final class WebViewManager: ObservableObject {
         accountStore = store
     }
 
-    // MARK: - Per-account proxy
+    // MARK: - Effective proxy (account > global > direct)
 
-    /// The account's proxy as WebKit wants it: empty (direct, system
-    /// settings) unless the account has an active, well-formed proxy.
-    /// The password comes from the Keychain at apply time and is
-    /// handed to ProxyConfiguration via applyCredential — it is never
-    /// embedded in a URL or written to disk by this app.
+    /// The account's EFFECTIVE proxy as WebKit wants it: its own
+    /// active proxy if set, else the Settings global proxy if set,
+    /// else empty (direct, system settings). The global value is
+    /// re-read from GlobalProxyStore on every web-view creation,
+    /// so no creation path (account screen, hidden watcher, group
+    /// chat, login popup via the opener's store) can miss a global
+    /// change — AccountStore discards affected live views on save,
+    /// and the rebuild lands here. The password comes from the
+    /// Keychain at apply time (account item, or the global item
+    /// for a global route) and is handed to ProxyConfiguration via
+    /// applyCredential — it is never embedded in a URL or written
+    /// to disk by this app. A configured route whose password is
+    /// missing still gets its ProxyConfiguration (without a
+    /// credential), so the proxy auth-fails closed instead of the
+    /// account silently going direct.
     static func proxyConfigurations(for account: MuseAccount) -> [ProxyConfiguration] {
-        guard let settings = account.proxy, settings.isActive else { return [] }
-        let password = settings.username == nil
-            ? nil : ProxyKeychain.load(accountID: account.id)
+        let effective = account.effectiveProxy(global: GlobalProxyStore.load())
+        guard let settings = effective.settings else { return [] }
+        let password: String?
+        if settings.username == nil {
+            password = nil
+        } else if effective.source == .account {
+            password = ProxyKeychain.load(accountID: account.id)
+        } else {
+            password = ProxyKeychain.loadGlobal()
+        }
         guard let configuration = makeProxyConfiguration(settings: settings, password: password)
         else { return [] }
         return [configuration]
@@ -211,28 +228,92 @@ final class WebViewManager: ObservableObject {
         if let username = settings.username, let password {
             configuration.applyCredential(username: username, password: password)
         }
+        // Fail closed, explicitly: a dead account/global proxy
+        // fails the load instead of falling back to the phone's
+        // real IP. (This is also the documented default; stating
+        // it keeps the guarantee auditable at the call site.)
+        configuration.allowFailover = false
         return configuration
+    }
+
+    /// One ephemeral session routed exactly like an account page
+    /// would be: through the given proxy (fail-closed), or direct
+    /// when settings is nil. No cookie/credential storage, so a
+    /// probe can never carry an account session.
+    private static func probeSession(
+        settings: AccountProxySettings?, password: String?
+    ) -> URLSession? {
+        let sessionConfiguration = URLSessionConfiguration.ephemeral
+        sessionConfiguration.httpCookieStorage = nil
+        sessionConfiguration.httpShouldSetCookies = false
+        sessionConfiguration.urlCredentialStorage = nil
+        sessionConfiguration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        if let settings {
+            guard let configuration = makeProxyConfiguration(
+                settings: settings, password: password) else { return nil }
+            sessionConfiguration.proxyConfigurations = [configuration]
+        }
+        sessionConfiguration.timeoutIntervalForRequest = 8
+        sessionConfiguration.timeoutIntervalForResource = 10
+        return URLSession(configuration: sessionConfiguration)
+    }
+
+    /// Exit IP seen through the given route (nil settings =
+    /// direct), from api.ipify.org — the same endpoint the desktop
+    /// apps use. Only ever called from an explicit Test / Check IP
+    /// tap, never on ordinary page loads. Returns the IP string,
+    /// or nil when the lookup itself failed.
+    private static func exitIP(
+        settings: AccountProxySettings?, password: String?
+    ) async -> String? {
+        guard let session = probeSession(settings: settings, password: password),
+              let url = URL(string: "https://api.ipify.org?format=json") else {
+            return nil
+        }
+        defer { session.invalidateAndCancel() }
+        struct ExitIPResponse: Decodable { let ip: String }
+        do {
+            let (data, response) = try await session.data(for: URLRequest(url: url))
+            guard (response as? HTTPURLResponse)?.statusCode == 200,
+                  let decoded = try? JSONDecoder().decode(ExitIPResponse.self, from: data),
+                  AccountProxySettings.isValidHost(decoded.ip) else { return nil }
+            return decoded.ip
+        } catch {
+            return nil
+        }
+    }
+
+    /// "Check IP" for a SAVED effective route: measures the exit
+    /// IP through exactly that route (account proxy, global proxy,
+    /// or direct) and names the source, so the result can never be
+    /// mistaken for the other route's IP.
+    static func checkExitIP(
+        effective: EffectiveProxy, password: String?
+    ) async -> String {
+        if let ip = await exitIP(settings: effective.settings, password: password) {
+            return String(format: L("%@: exit IP %@"), effective.source.label, ip)
+        }
+        return String(format: L("%@: exit IP lookup failed — the route may be down. Nothing fell back to a direct connection."),
+                      effective.source.label)
     }
 
     /// Desktop-parity "Test connection": one HEAD request to the
     /// account's own home page through the entered proxy (not the
     /// saved one), so the form can prove the endpoint + credentials
-    /// before saving. URLSession with the same ProxyConfiguration
-    /// the web view will use. Proxy is per account for EVERY
-    /// service, so the probe target follows the account.
+    /// before saving, then the exit IP through the same proxy.
+    /// URLSession with the same ProxyConfiguration the web view
+    /// will use. Proxy applies for EVERY service, so the probe
+    /// target follows the account (the global-proxy test probes
+    /// muse.ai). The caller prefixes the source ("Account
+    /// proxy" / "Global proxy") — this string is route-neutral.
     static func testProxy(
         settings: AccountProxySettings, password: String?,
         homeURL: URL = museURL
     ) async -> String {
-        guard let configuration = makeProxyConfiguration(settings: settings, password: password)
+        guard let session = probeSession(settings: settings, password: password)
         else {
-            return "Proxy unavailable (the host or port is not usable)"
+            return L("Proxy unavailable (the host or port is not usable)")
         }
-        let sessionConfiguration = URLSessionConfiguration.ephemeral
-        sessionConfiguration.proxyConfigurations = [configuration]
-        sessionConfiguration.timeoutIntervalForRequest = 8
-        sessionConfiguration.timeoutIntervalForResource = 10
-        let session = URLSession(configuration: sessionConfiguration)
         defer { session.invalidateAndCancel() }
         var request = URLRequest(url: homeURL)
         request.httpMethod = "HEAD"
@@ -241,10 +322,20 @@ final class WebViewManager: ObservableObject {
             let (_, response) = try await session.data(for: request)
             let ms = Int(Date().timeIntervalSince(start) * 1000)
             let code = (response as? HTTPURLResponse)?.statusCode ?? 200
-            return "Proxy reachable · \(ms) ms (HTTP \(code))"
+            var message = String(
+                format: L("Proxy reachable · %@ ms (HTTP %@)"),
+                "\(ms)", "\(code)")
+            if let ip = await exitIP(settings: settings, password: password) {
+                message += " · " + String(format: L("exit IP %@"), ip)
+            } else {
+                message += " · " + L("exit IP lookup failed")
+            }
+            return message
         } catch {
             let ms = Int(Date().timeIntervalSince(start) * 1000)
-            return "Proxy unavailable (\(error.localizedDescription), took \(ms) ms)"
+            return String(
+                format: L("Proxy unavailable (%@, took %@ ms)"),
+                error.localizedDescription, "\(ms)")
         }
     }
 
@@ -271,15 +362,16 @@ final class WebViewManager: ObservableObject {
         }
         let config = WKWebViewConfiguration()
         let dataStore = WKWebsiteDataStore(forIdentifier: account.id)
-        // Per-account proxy (desktop parity): set on THIS account's
-        // data store before the web view exists or loads anything, so
-        // the first request — sign-in included — already leaves via
-        // the account's own exit IP. Login popups reuse the opener's
-        // data store object (makePopup), so they inherit the proxy;
-        // group-chat members each have their own store, so concurrent
-        // turns keep separate routes. allowFailover stays at its
-        // default false: a dead proxy fails the load instead of
-        // silently falling back to the phone's real IP.
+        // Effective proxy (account > global > direct): set on THIS
+        // account's data store before the web view exists or loads
+        // anything, so the first request — sign-in included —
+        // already leaves via the effective exit IP. Login popups
+        // reuse the opener's data store object (makePopup), so they
+        // inherit the route; group-chat members each have their own
+        // store, so concurrent turns keep separate routes.
+        // allowFailover is explicitly false: a dead proxy fails the
+        // load instead of silently falling back to the phone's
+        // real IP.
         dataStore.proxyConfigurations = Self.proxyConfigurations(for: account)
         config.websiteDataStore = dataStore
         // Ask for the desktop site, not the mobile one.

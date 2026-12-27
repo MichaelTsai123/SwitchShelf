@@ -116,8 +116,8 @@ object L10n {
             { m -> "Auto-approve untuk ${m.groupValues[1]}?" },
         Regex("""Auto-approve off for (.+)\. Approvals wait for you again\.""") to
             { m -> "Auto-approve mati untuk ${m.groupValues[1]}. Persetujuan menunggu kamu lagi." },
-        Regex("""Keeps the pages of auto-approve accounts alive in a foreground service \(persistent notification, Stop button included\), so approvals are clicked while you are away — even after closing the app from recents\. It loads the muse\.ai home page and opens the Approvals panel itself\. Accounts with an active proxy are skipped in background mode \(Android proxy is app-wide; their page is never fetched direct\)\. Max (\d+) accounts\. Uses some battery while on\.""") to
-            { m -> "Menjaga halaman akun auto-approve tetap hidup di foreground service (notifikasi permanen, termasuk tombol Berhenti), jadi persetujuan tetap diklik saat kamu pergi — bahkan setelah aplikasi ditutup dari recents. Halaman utama muse.ai dimuat dan panel Approvals dibuka sendiri. Akun dengan proxy aktif dilewati di mode latar belakang (proxy Android berlaku untuk seluruh aplikasi; halamannya tidak pernah dimuat langsung). Maks ${m.groupValues[1]} akun. Memakai sedikit baterai saat aktif." },
+        Regex("""Keeps the pages of auto-approve accounts alive in a foreground service \(persistent notification, Stop button included\), so approvals are clicked while you are away — even after closing the app from recents\. It loads the muse\.ai home page and opens the Approvals panel itself\. Accounts with an active effective proxy \(their own or the global one\) are skipped in background mode \(Android proxy is app-wide; their page is never fetched direct\)\. Max (\d+) accounts\. Uses some battery while on\.""") to
+            { m -> "Menjaga halaman akun auto-approve tetap hidup di foreground service (notifikasi permanen, termasuk tombol Berhenti), jadi persetujuan tetap diklik saat kamu pergi — bahkan setelah aplikasi ditutup dari recents. Halaman utama muse.ai dimuat dan panel Approvals dibuka sendiri. Akun dengan proxy efektif aktif (proxy sendiri atau proxy global) dilewati di mode latar belakang (proxy Android berlaku untuk seluruh aplikasi; halamannya tidak pernah dimuat langsung). Maks ${m.groupValues[1]} akun. Memakai sedikit baterai saat aktif." },
         Regex("""⬇ Update v(.+) available""") to
             { m -> "⬇ Pembaruan v${m.groupValues[1]} tersedia" },
         Regex("""Update v(.+) available""") to
@@ -142,12 +142,21 @@ object L10n {
             { m -> "Mengunduh pembaruan v${m.groupValues[1]}…" },
         Regex("""No browser found\. Release page: (.+)""") to
             { m -> "Browser tidak ditemukan. Halaman rilis: ${m.groupValues[1]}" },
-        Regex("""(\d+) account\(s\) skipped: open the account to refresh its quota through its own proxy\.""") to
-            { m -> "${m.groupValues[1]} akun dilewati: buka akunnya untuk menyegarkan kuotanya lewat proxynya sendiri." },
+        Regex("""(\d+) account\(s\) skipped: open the account to refresh its quota through its effective proxy\.""") to
+            { m -> "${m.groupValues[1]} akun dilewati: buka akunnya untuk menyegarkan kuotanya lewat proxy efektifnya." },
         Regex("""Sign in · (.+)""") to { m -> "Masuk · ${m.groupValues[1]}" },
         Regex("""(.+) · direct""") to { m -> "${m.groupValues[1]} · langsung" },
         Regex("""Delete selected \((\d+)\)""") to
             { m -> "Hapus yang dipilih (${m.groupValues[1]})" },
+        Regex("""(\d+) selected""") to
+            { m -> "${m.groupValues[1]} dipilih" },
+        Regex("""Export \((\d+)\)""") to
+            { m -> "Export (${m.groupValues[1]})" },
+        Regex("""Delete \((\d+)\)""") to
+            { m -> "Hapus (${m.groupValues[1]})" },
+        Regex("""Export (\d+) account\(s\)""") to
+            { m -> "Export ${m.groupValues[1]} akun" },
+        Regex("""Select (.+)""") to { m -> "Pilih ${m.groupValues[1]}" },
         Regex("""Delete (\d+) account\(s\)\?""") to
             { m -> "Hapus ${m.groupValues[1]} akun?" },
         Regex("""(?s)(.+)\n\nTheir saved sessions on this phone are wiped\. The accounts themselves stay\. This cannot be undone\.""") to
@@ -245,7 +254,62 @@ object L10n {
         Regex("""Only this account uses this proxy — sign-in, pages and downloads included(, quota and group chats too)?\. If the proxy is down, this account will not load instead of silently using your real IP\.""") to
             { m -> "Hanya akun ini yang memakai proxy ini — termasuk masuk, halaman, dan unduhan" +
                 (if (m.groupValues[1].isNotEmpty()) ", juga kuota dan group chat" else "") +
-                ". Kalau proxynya mati, akun ini tidak akan termuat daripada diam-diam memakai IP aslimu." }
+                ". Kalau proxynya mati, akun ini tidak akan termuat daripada diam-diam memakai IP aslimu." },
+        // ---- Global proxy (Settings) + effective-proxy badges ----
+        Regex("""Global proxy · ((?:HTTP|SOCKS5) .+) · Exit IP (.+)""") to
+            { m -> "Proxy global · ${m.groupValues[1]} · IP keluar ${m.groupValues[2]}" },
+        Regex("""Account proxy · ((?:HTTP|SOCKS5) .+) · Exit IP (.+)""") to
+            { m -> "Proxy akun · ${m.groupValues[1]} · IP keluar ${m.groupValues[2]}" },
+        Regex("""(Global|Account) proxy · Exit IP (.+) · (.+)""") to
+            { m -> (if (m.groupValues[1] == "Global") "Proxy global" else "Proxy akun") + " · IP keluar ${m.groupValues[2]} · ${m.groupValues[3]}" },
+        Regex("""(Global|Account) proxy · Exit IP (.+)""") to
+            { m -> (if (m.groupValues[1] == "Global") "Proxy global" else "Proxy akun") + " · IP keluar ${m.groupValues[2]}" },
+        Regex("""Global proxy · ((?:HTTP|SOCKS5) .+)""") to
+            { m -> "Proxy global · ${m.groupValues[1]}" },
+        Regex("""Account proxy · ((?:HTTP|SOCKS5) .+)""") to
+            { m -> "Proxy akun · ${m.groupValues[1]}" },
+        Regex("""Account proxy off · (.+)""") to
+            { m -> "Proxy akun mati · ${m.groupValues[1]}" },
+        Regex("""Saved: (.+) · (\d+) account\(s\) use it, (\d+) keep their own proxy""") to
+            { m -> "Tersimpan: ${m.groupValues[1]} · ${m.groupValues[2]} akun memakainya, ${m.groupValues[3]} tetap pakai proxy sendiri" },
+        Regex("""(.+) — type to replace""") to
+            { m -> "${m.groupValues[1]} — ketik untuk mengganti" },
+        Regex("""Blank or off uses the global proxy \((.+)\) from Settings\. A proxy saved here wins over the global one for this account only\.""") to
+            { m -> "Kosong atau mati berarti memakai proxy global (${m.groupValues[1]}) dari Pengaturan. Proxy yang disimpan di sini menang atas proxy global untuk akun ini saja." },
+        Regex("""Optional proxy for this account only — it wins over the global proxy\. Leave blank to use the global proxy \((.+)\) from Settings\. Never use a free proxy for a logged-in account\.""") to
+            { m -> "Proxy opsional untuk akun ini saja — menang atas proxy global. Kosongkan untuk memakai proxy global (${m.groupValues[1]}) dari Pengaturan. Jangan pernah pakai proxy gratis untuk akun yang sudah login." },
+        Regex("""(Global|Account) proxy · Proxy reachable · (\d+) ms \(HTTP (\d+)\) · Exit IP (.+)""") to
+            { m -> (if (m.groupValues[1] == "Global") "Proxy global" else "Proxy akun") + " · Proxy terjangkau · ${m.groupValues[2]} ms (HTTP ${m.groupValues[3]}) · IP keluar ${m.groupValues[4]}" },
+        Regex("""(Global|Account) proxy · Proxy reachable · (\d+) ms \(HTTP (\d+)\) · Exit IP check failed""") to
+            { m -> (if (m.groupValues[1] == "Global") "Proxy global" else "Proxy akun") + " · Proxy terjangkau · ${m.groupValues[2]} ms (HTTP ${m.groupValues[3]}) · cek IP keluar gagal" },
+        Regex("""(Global|Account) proxy · Proxy unavailable \((.+), took (\d+) ms\) · Exit IP (.+)""") to
+            { m -> (if (m.groupValues[1] == "Global") "Proxy global" else "Proxy akun") + " · Proxy tidak tersedia (${m.groupValues[2]}, ${m.groupValues[3]} ms) · IP keluar ${m.groupValues[4]}" },
+        Regex("""(Global|Account) proxy · Proxy unavailable \((.+), took (\d+) ms\) · Exit IP check failed""") to
+            { m -> (if (m.groupValues[1] == "Global") "Proxy global" else "Proxy akun") + " · Proxy tidak tersedia (${m.groupValues[2]}, ${m.groupValues[3]} ms) · cek IP keluar gagal" },
+        Regex("""Global proxy · (.+) · Proxy reachable · (\d+) ms \(HTTP (\d+)\) · Exit IP (.+)""") to
+            { m -> "Proxy global · ${m.groupValues[1]} · Proxy terjangkau · ${m.groupValues[2]} ms (HTTP ${m.groupValues[3]}) · IP keluar ${m.groupValues[4]}" },
+        Regex("""Global proxy · (.+) · Proxy reachable · (\d+) ms \(HTTP (\d+)\) · Exit IP check failed""") to
+            { m -> "Proxy global · ${m.groupValues[1]} · Proxy terjangkau · ${m.groupValues[2]} ms (HTTP ${m.groupValues[3]}) · cek IP keluar gagal" },
+        Regex("""Global proxy · (.+) · Proxy unavailable \((.+), took (\d+) ms\) · Exit IP (.+)""") to
+            { m -> "Proxy global · ${m.groupValues[1]} · Proxy tidak tersedia (${m.groupValues[2]}, ${m.groupValues[3]} ms) · IP keluar ${m.groupValues[4]}" },
+        Regex("""Global proxy · (.+) · Proxy unavailable \((.+), took (\d+) ms\) · Exit IP check failed""") to
+            { m -> "Proxy global · ${m.groupValues[1]} · Proxy tidak tersedia (${m.groupValues[2]}, ${m.groupValues[3]} ms) · cek IP keluar gagal" },
+        Regex("""(?s)(Global|Account) proxy · Proxy (reachable|unavailable) (.+)\nWarning: this device's WebView does not support proxy override, so the account page cannot use any proxy here\.""") to
+            { m -> (if (m.groupValues[1] == "Global") "Proxy global" else "Proxy akun") + " · Proxy " + (if (m.groupValues[2] == "reachable") "terjangkau " else "tidak tersedia ") + m.groupValues[3].replace("Exit IP check failed", "cek IP keluar gagal").replace("Exit IP", "IP keluar") + "\nPeringatan: WebView perangkat ini tidak mendukung proxy override, jadi halaman akun tidak bisa memakai proxy apa pun di sini." },
+        Regex("""(Global|Account) proxy · Exit IP check failed — the proxy may be down\. Nothing was fetched direct\.""") to
+            { m -> (if (m.groupValues[1] == "Global") "Proxy global" else "Proxy akun") + " · Cek IP keluar gagal — proxynya mungkin mati. Tidak ada yang dimuat langsung." },
+        Regex(""" · global proxy (.+)""") to
+            { m -> " · proxy global ${m.groupValues[1]}" },
+        Regex(""" · account proxy (.+)""") to
+            { m -> " · proxy akun ${m.groupValues[1]}" },
+        Regex("""Auto-approve: (OFF|Filtered|Full)""") to
+            { m -> "Auto-approve: " + when (m.groupValues[1]) {
+                "Filtered" -> "Terfilter"; "Full" -> "Penuh"; else -> "OFF"
+            } },
+        Regex("""Downloading (.+) via the global proxy…""") to
+            { m -> "Mengunduh ${m.groupValues[1]} lewat proxy global…" },
+        Regex("""(?s)Download failed via the global proxy: (.+)""") to
+            { m -> "Unduhan gagal lewat proxy global: ${m.groupValues[1]}" }
     )
 
     private val id: Map<String, String> = mapOf(
@@ -481,6 +545,13 @@ object L10n {
             "Ganti nama, atur proxy khusus, pindahkan akun ke atas atau bawah, atau centang beberapa dan hapus bersama. Menghapus membersihkan profil terisolasi akun itu di HP ini; akun Muse-nya sendiri tidak disentuh.",
         "Select none" to "Batalkan pilihan",
         "Select all" to "Pilih semua",
+        "Select" to "Pilih",
+        "Deselect all" to "Batalkan semua pilihan",
+        "✓ Selected" to "✓ Dipilih",
+        "Encrypted .musebackup (recommended)" to
+            "Backup terenkripsi .musebackup (disarankan)",
+        "Plain JSON (not protected)" to "JSON biasa (tanpa proteksi)",
+        "Export plain JSON…" to "Export JSON biasa…",
         "Tick at least one account first." to "Centang minimal satu akun dulu.",
         "Turn on auto-approve…" to "Nyalakan auto-approve…",
         "Rename" to "Ganti nama",
@@ -551,6 +622,67 @@ object L10n {
             "Password tersimpan juga dihapus, dan akun kembali ke koneksi biasamu.",
         "Saving reloads this account's page next time you open it, so the new route applies to everything. The login itself is kept." to
             "Menyimpan akan memuat ulang halaman akun ini saat berikutnya kamu buka, jadi rute baru berlaku untuk semuanya. Loginnya sendiri tetap dipertahankan.",
+
+        // ---- Global proxy (Settings) ----
+        "Global proxy" to "Proxy global",
+        "Account proxy" to "Proxy akun",
+        "◎ GLOBAL PROXY" to "◎ PROXY GLOBAL",
+        "◎ ACCOUNT PROXY" to "◎ PROXY AKUN",
+        "◎ GLOBAL PROXY ✕" to "◎ PROXY GLOBAL ✕",
+        "Global proxy invalid — fix or clear it in Settings" to
+            "Proxy global tidak valid — perbaiki atau hapus di Pengaturan",
+        " · global proxy invalid" to " · proxy global tidak valid",
+        " · direct" to " · langsung",
+        "Test" to "Tes",
+        "Check IP" to "Cek IP",
+        "One proxy for every account that has no proxy of its own. An account's own proxy always wins; with no global proxy, blank accounts stay direct. Saving applies immediately — open accounts without their own proxy reload through it (login kept), accounts with their own proxy are untouched. A dead global proxy fails closed instead of silently using your real IP. Stored on this phone only: never included in backups or exports." to
+            "Satu proxy untuk semua akun yang tidak punya proxy sendiri. Proxy akun sendiri selalu menang; tanpa proxy global, akun kosong tetap langsung. Simpan langsung berlaku — akun terbuka tanpa proxy sendiri dimuat ulang lewat proxy ini (login tetap), akun dengan proxy sendiri tidak disentuh. Proxy global yang mati gagal tertutup, bukan diam-diam memakai IP aslimu. Tersimpan hanya di HP ini: tidak pernah masuk backup atau ekspor.",
+        "Saved global proxy is invalid — fix or clear it. Accounts without their own proxy will not load instead of using your real IP." to
+            "Proxy global tersimpan tidak valid — perbaiki atau hapus. Akun tanpa proxy sendiri tidak akan dimuat, bukan memakai IP aslimu.",
+        "Not set — accounts without their own proxy are direct." to
+            "Belum diatur — akun tanpa proxy sendiri langsung.",
+        "Credentials are never shown. Type a new proxy to replace the saved one; leave the box empty to keep it. Supports HTTP / SOCKS5, host:port, or host:port:user:pass. The password is stored encrypted with a key in this phone's keystore." to
+            "Kredensial tidak pernah ditampilkan. Ketik proxy baru untuk mengganti yang tersimpan; kosongkan kotak untuk mempertahankannya. Mendukung HTTP / SOCKS5, host:port, atau host:port:user:pass. Password disimpan terenkripsi dengan kunci di keystore HP ini.",
+        "Type a proxy first, then Test." to "Ketik proxy dulu, lalu Tes.",
+        "Type a proxy first, then Save." to "Ketik proxy dulu, lalu Simpan.",
+        "Nothing typed — the saved global proxy is unchanged. Use Clear to remove it." to
+            "Tidak ada yang diketik — proxy global tersimpan tidak berubah. Pakai Hapus untuk menghapusnya.",
+        "Use protocol://user:pass@host:port (protocol is http or socks5), host:port, or host:port:user:pass. Nothing was saved; the previous global proxy is unchanged." to
+            "Pakai protocol://user:pass@host:port (protokolnya http atau socks5), host:port, atau host:port:user:pass. Tidak ada yang disimpan; proxy global sebelumnya tidak berubah.",
+        "Global proxy saved — accounts without their own proxy now use it; the open one reloads through it. Use Test or Check IP to verify the exit IP." to
+            "Proxy global tersimpan — akun tanpa proxy sendiri sekarang memakainya; akun yang terbuka dimuat ulang lewat proxy ini. Pakai Tes atau Cek IP untuk memverifikasi IP keluar.",
+        "Global proxy cleared — accounts without their own proxy are back to direct." to
+            "Proxy global dihapus — akun tanpa proxy sendiri kembali langsung.",
+        "Its own account proxy is off, so the global proxy applies." to
+            "Proxy akunnya sendiri mati, jadi proxy global yang berlaku.",
+        "Its own account proxy is off." to "Proxy akunnya sendiri mati.",
+        "Blank or off uses the global proxy from Settings — but the saved global proxy is invalid, so this account will not load until you fix or clear it there. A proxy saved here wins over the global one." to
+            "Kosong atau mati berarti memakai proxy global dari Pengaturan — tapi proxy global tersimpan tidak valid, jadi akun ini tidak akan dimuat sampai kamu perbaiki atau hapus di sana. Proxy yang disimpan di sini menang atas proxy global.",
+        "Blank or off means direct: no global proxy is set in Settings. A proxy saved here applies to this account only." to
+            "Kosong atau mati berarti langsung: tidak ada proxy global di Pengaturan. Proxy yang disimpan di sini hanya berlaku untuk akun ini.",
+        "Proxy saved but off. This account uses the global proxy from Settings." to
+            "Proxy tersimpan tapi mati. Akun ini memakai proxy global dari Pengaturan.",
+        "Proxy removed. This account uses the global proxy from Settings." to
+            "Proxy dihapus. Akun ini memakai proxy global dari Pengaturan.",
+        "The saved password is deleted too, and the account goes back to the global proxy from Settings." to
+            "Password tersimpan juga dihapus, dan akun kembali ke proxy global dari Pengaturan.",
+        "Optional proxy for this account only — it wins over the global proxy. The saved global proxy in Settings is invalid, so leaving this blank will not load instead of using your real IP. Never use a free proxy for a logged-in account." to
+            "Proxy opsional untuk akun ini saja — menang atas proxy global. Proxy global tersimpan di Pengaturan tidak valid, jadi mengosongkan ini tidak akan dimuat, bukan memakai IP aslimu. Jangan pernah pakai proxy gratis untuk akun yang sudah login.",
+        "Optional dedicated proxy for this account only. Leave empty for your normal connection (no global proxy is set in Settings). Never use a free proxy for a logged-in account." to
+            "Proxy khusus opsional untuk akun ini saja. Kosongkan untuk koneksi biasamu (tidak ada proxy global di Pengaturan). Jangan pernah pakai proxy gratis untuk akun yang sudah login.",
+        "Use protocol://user:pass@host:port (protocol is http or socks5), host:port, or host:port:user:pass — or clear the field to use the global proxy from Settings (direct when none is set). The proxy tutorial shows examples." to
+            "Pakai protocol://user:pass@host:port (protokolnya http atau socks5), host:port, atau host:port:user:pass — atau kosongkan kolomnya untuk memakai proxy global dari Pengaturan (langsung kalau tidak ada). Tutorial proxy menunjukkan contohnya.",
+        "The global proxy in Settings is invalid, so this account was not loaded instead of using your real IP. Fix or clear it in Settings." to
+            "Proxy global di Pengaturan tidak valid, jadi akun ini tidak dimuat, bukan memakai IP aslimu. Perbaiki atau hapus di Pengaturan.",
+        "The global proxy in Settings is invalid, so nothing was sent instead of using your real IP. Fix or clear it in Settings." to
+            "Proxy global di Pengaturan tidak valid, jadi tidak ada yang dikirim, bukan memakai IP aslimu. Perbaiki atau hapus di Pengaturan.",
+        "Download failed: the global proxy in Settings is invalid. Fix or clear it in Settings first." to
+            "Unduhan gagal: proxy global di Pengaturan tidak valid. Perbaiki atau hapus dulu di Pengaturan.",
+
+        "Password-protected backup, same format as Mac/Windows. Old Muse Switcher backups import here too. Auto-approve and proxy settings (including the global proxy) stay on this phone and are not included." to
+            "Backup berpassword, format sama seperti Mac/Windows. Backup Muse Switcher lama juga bisa diimpor di sini. Pengaturan auto-approve dan proxy (termasuk proxy global) tetap di HP ini dan tidak ikut backup.",
+        "Enter the backup password. Accounts already on this phone (same name or email) are skipped; auto-approve and proxy (including the global proxy) stay as set on this phone." to
+            "Masukkan password backup. Akun yang sudah ada di HP ini (nama atau email sama) dilewati; auto-approve dan proxy (termasuk proxy global) tetap seperti yang diatur di HP ini.",
 
         // ---- Cookie tutorial ----
         "How to get cookies" to "Cara mendapatkan cookies",
@@ -804,8 +936,8 @@ object L10n {
         "Encrypted backup" to "Backup terenkripsi",
         "Export .musebackup…" to "Export .musebackup…",
         "Import .musebackup…" to "Import .musebackup…",
-        "Password-protected backup, same format as Mac/Windows. Auto-approve and proxy settings stay on this phone and are not included." to
-            "Backup berpassword, format sama seperti Mac/Windows. Pengaturan auto-approve dan proxy tetap di HP ini dan tidak ikut backup.",
+        "Password-protected backup, same format as Mac/Windows. Auto-approve and proxy settings (including the global proxy) stay on this phone and are not included." to
+            "Backup berpassword, format sama seperti Mac/Windows. Pengaturan auto-approve dan proxy (termasuk proxy global) tetap di HP ini dan tidak ikut backup.",
         "Backup cookies (JSON)" to "Backup cookies (JSON)",
         "Plain, unprotected backup. Treat the file like a password." to
             "Backup plain tanpa proteksi. Anggap file-nya seperti password.",

@@ -7,6 +7,15 @@ import Security
 final class AccountStore: ObservableObject {
     @Published var accounts: [MuseAccount] = []
     @Published var selection: SidebarSelection? = .dashboard
+    /// The Settings global proxy (nil = none): fallback route for
+    /// every account without its own ACTIVE proxy. Local to this
+    /// iPhone only — persisted as the masked `globalProxyUrl`
+    /// UserDefaults value (no password; that is in the Keychain)
+    /// and deliberately excluded from every backup/export format,
+    /// exactly like per-account proxy settings. Published so
+    /// badges, detail, health and the watcher refresh the moment
+    /// it changes.
+    @Published private(set) var globalProxy: AccountProxySettings?
     /// Audit log of auto-approved clicks (newest last, capped at 100).
     @Published private(set) var autoApproveLog: [AutoApproveLogEntry] = []
 
@@ -19,6 +28,7 @@ final class AccountStore: ObservableObject {
         try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
         self.fileURL = support.appendingPathComponent("accounts.json")
         self.autoApproveLogURL = support.appendingPathComponent("auto-approve-log.json")
+        self.globalProxy = GlobalProxyStore.load()
         load()
         if let data = try? Data(contentsOf: autoApproveLogURL),
            let decoded = try? JSONDecoder().decode([AutoApproveLogEntry].self, from: data) {
@@ -77,7 +87,9 @@ final class AccountStore: ObservableObject {
     /// the backup's UUID so group-chat members still point at it.
     /// No-op when the id already exists (the importer dedups by
     /// name/email first; this is the floor). Auto-approve and
-    /// proxy are local per device and never restored here.
+    /// account proxy are local per device and never restored here;
+    /// the imported account simply falls back to this iPhone's
+    /// global proxy, if one is set, like any proxy-free account.
     @discardableResult
     func addImportedAccount(_ account: MuseAccount) -> Bool {
         guard !accounts.contains(where: { $0.id == account.id }) else { return false }
@@ -117,12 +129,102 @@ final class AccountStore: ObservableObject {
         case .remove:
             ProxyKeychain.delete(accountID: id)
         }
-        let oldKey = accounts[index].proxy?.effectiveKey ?? "direct"
+        // Compare EFFECTIVE routes (account > global > direct),
+        // not just the account field: removing/disabling the
+        // account proxy while a global proxy is set changes the
+        // route to global, and saving an account proxy over a
+        // global route changes it to the account's — both must
+        // rebuild the live view before anything else loads.
+        let oldKey = accounts[index].effectiveProxy(global: globalProxy).effectiveKey
         accounts[index].proxy = settings
         save()
-        let newKey = settings?.effectiveKey ?? "direct"
-        if oldKey != newKey || passwordChange != .keep {
+        let newEffective = accounts[index].effectiveProxy(global: globalProxy)
+        if oldKey != newEffective.effectiveKey
+            || (passwordChange != .keep && newEffective.source == .account) {
             WebViewManager.shared.discardWebView(for: id)
+        }
+        return true
+    }
+
+    // MARK: - Global proxy
+
+    /// One account's effective route (account proxy if active,
+    /// else the global proxy if set, else direct) — the single
+    /// resolution badges, detail, Check IP and health all read.
+    func effectiveProxy(for account: MuseAccount) -> EffectiveProxy {
+        account.effectiveProxy(global: globalProxy)
+    }
+
+    /// Whether a global proxy password is saved, so Settings can
+    /// show the masked endpoint without ever displaying it.
+    func hasGlobalProxyPassword() -> Bool {
+        ProxyKeychain.loadGlobal() != nil
+    }
+
+    /// The saved global password, for Test / Check IP only. Never
+    /// shown in the UI and never written anywhere but the
+    /// Keychain item it came from.
+    func globalProxyPassword() -> String? {
+        ProxyKeychain.loadGlobal()
+    }
+
+    /// Saves (or clears, with nil) the global proxy and applies it
+    /// IMMEDIATELY: every live account whose effective route
+    /// changes — i.e. accounts without their own active proxy —
+    /// has its web view discarded (login kept), so the next render
+    /// / open rebuilds it through the new route before anything
+    /// loads, and the hidden auto-approve watcher re-mounts via
+    /// ContentView's globalProxy onChange. Accounts with their
+    /// own active proxy are untouched. A dead global proxy then
+    /// fails those accounts' loads closed (allowFailover stays
+    /// false) instead of leaking the phone's real IP.
+    ///
+    /// The password change hits the Keychain first; if that fails
+    /// nothing is saved and false is returned. Only the masked
+    /// `globalProxyUrl` (no password) is persisted, in
+    /// UserDefaults — local to this iPhone and outside every
+    /// backup/export format.
+    @discardableResult
+    func updateGlobalProxy(
+        settings: AccountProxySettings?,
+        passwordChange: ProxyPasswordChange
+    ) -> Bool {
+        // Resolve everything that can fail before touching the
+        // Keychain or the stored value, so a failed save changes
+        // nothing at all.
+        var normalized: AccountProxySettings?
+        var storedUrl: String?
+        if let settings {
+            var value = settings
+            value.enabled = true
+            guard value.isActive, let stored = value.storedGlobalProxyUrl else {
+                return false
+            }
+            normalized = value
+            storedUrl = stored
+        }
+        switch passwordChange {
+        case .keep:
+            break
+        case .set(let password):
+            guard ProxyKeychain.saveGlobal(password: password) else { return false }
+        case .remove:
+            ProxyKeychain.deleteGlobal()
+        }
+        let oldGlobal = globalProxy
+        if let normalized, let storedUrl {
+            GlobalProxyStore.save(storedUrl: storedUrl)
+            globalProxy = normalized
+        } else {
+            GlobalProxyStore.clear()
+            globalProxy = nil
+        }
+        let routeChanged = (oldGlobal?.effectiveKey ?? "direct")
+            != (globalProxy?.effectiveKey ?? "direct")
+        if routeChanged || passwordChange != .keep {
+            for account in accounts where account.proxy?.isActive != true {
+                WebViewManager.shared.discardWebView(for: account.id)
+            }
         }
         return true
     }
@@ -271,27 +373,75 @@ final class AccountStore: ObservableObject {
     }
 }
 
+/// The persisted global proxy: ONE masked `globalProxyUrl` value in
+/// UserDefaults (scheme + username + host + port, never the
+/// password). Local to this iPhone and read by no backup/export
+/// code path — encrypted backup, plain cookie backup and selected-
+/// accounts export all serialize accounts/groups only, so the
+/// global proxy cannot travel with them. WebViewManager reads it
+/// through load() at web-view creation, so every creation path
+/// (account screen, hidden watcher, group chat) resolves the same
+/// effective route AccountStore publishes.
+enum GlobalProxyStore {
+    static let defaultsKey = "globalProxyUrl"
+
+    /// The saved global proxy settings, or nil when none is set
+    /// (or the stored value no longer parses/validates — only
+    /// possible if UserDefaults was hand-edited, since Settings
+    /// validates before saving; the password, if any, is then
+    /// simply never used).
+    static func load() -> AccountProxySettings? {
+        guard let raw = UserDefaults.standard.string(forKey: defaultsKey),
+              let parsed = AccountProxySettings.parse(
+                raw, allowUsernameWithoutPassword: true),
+              parsed.settings.isActive else { return nil }
+        return parsed.settings
+    }
+
+    static func save(storedUrl: String) {
+        UserDefaults.standard.set(storedUrl, forKey: defaultsKey)
+    }
+
+    static func clear() {
+        UserDefaults.standard.removeObject(forKey: defaultsKey)
+    }
+}
+
 /// Proxy passwords in the iOS Keychain, one generic-password item per
-/// account UUID. ThisDeviceOnly + AfterFirstUnlock: the password is
-/// usable whenever the app runs after the phone's first unlock, is
-/// never synced to iCloud, and does not migrate to a new phone in a
-/// backup — re-entering it there is the safe failure mode. It is
-/// deliberately not part of accounts.json or the plain cookie backup.
+/// account UUID, plus one for the global proxy. ThisDeviceOnly +
+/// AfterFirstUnlock: the password is usable whenever the app runs
+/// after the phone's first unlock, is never synced to iCloud, and
+/// does not migrate to a new phone in a backup — re-entering it
+/// there is the safe failure mode. It is deliberately not part of
+/// accounts.json, the stored globalProxyUrl, or any backup/export.
 enum ProxyKeychain {
     private static let service = "com.fallahibagaskara.switchshelf.proxy"
+    /// Keychain account key for the global proxy password. Not a
+    /// UUID, so it can never collide with an account item.
+    private static let globalKey = "global-proxy"
 
-    private static func query(accountID: UUID) -> [String: Any] {
+    private static func query(key: String) -> [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: accountID.uuidString
+            kSecAttrAccount as String: key
         ]
     }
 
     @discardableResult
     static func save(password: String, accountID: UUID) -> Bool {
+        save(password: password, key: accountID.uuidString)
+    }
+
+    @discardableResult
+    static func saveGlobal(password: String) -> Bool {
+        save(password: password, key: globalKey)
+    }
+
+    @discardableResult
+    private static func save(password: String, key: String) -> Bool {
         let data = Data(password.utf8)
-        var attributes = query(accountID: accountID)
+        var attributes = query(key: key)
         attributes[kSecValueData as String] = data
         attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         let addStatus = SecItemAdd(attributes as CFDictionary, nil)
@@ -301,12 +451,20 @@ enum ProxyKeychain {
             kSecValueData as String: data,
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         ]
-        return SecItemUpdate(query(accountID: accountID) as CFDictionary,
+        return SecItemUpdate(query(key: key) as CFDictionary,
                              update as CFDictionary) == errSecSuccess
     }
 
     static func load(accountID: UUID) -> String? {
-        var attributes = query(accountID: accountID)
+        load(key: accountID.uuidString)
+    }
+
+    static func loadGlobal() -> String? {
+        load(key: globalKey)
+    }
+
+    private static func load(key: String) -> String? {
+        var attributes = query(key: key)
         attributes[kSecReturnData as String] = true
         attributes[kSecMatchLimit as String] = kSecMatchLimitOne
         var item: CFTypeRef?
@@ -316,6 +474,10 @@ enum ProxyKeychain {
     }
 
     static func delete(accountID: UUID) {
-        SecItemDelete(query(accountID: accountID) as CFDictionary)
+        SecItemDelete(query(key: accountID.uuidString) as CFDictionary)
+    }
+
+    static func deleteGlobal() {
+        SecItemDelete(query(key: globalKey) as CFDictionary)
     }
 }

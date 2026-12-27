@@ -851,6 +851,12 @@ pub struct AppSettings {
   pub auto_check_updates: bool,
   #[serde(default)]
   pub relay: RelayConfig,
+  /// Desktop global proxy (Windows/Linux): accounts with their own
+  /// proxy keep it, blank-proxy accounts inherit this, None =
+  /// direct/system. Local-only — BackupPayload carries no settings,
+  /// so it is excluded from backup/sync/export by construction.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub global_proxy_url: Option<String>,
   #[serde(default)]
   pub window_bounds: Option<WindowBounds>,
 }
@@ -885,9 +891,26 @@ impl Default for AppSettings {
       webdav: WebDavConfig::default(),
       auto_check_updates: true,
       relay: RelayConfig::default(),
+      global_proxy_url: None,
       window_bounds: None,
     }
   }
+}
+
+/// Effective proxy for an account: its own if set, else the desktop
+/// global proxy if set, else None (direct/system). Account wins.
+/// Returns (url, source) with source "account" | "global".
+pub fn effective_proxy(
+  account_proxy_url: Option<&str>,
+  global_proxy_url: Option<&str>,
+) -> Option<(String, &'static str)> {
+  if let Some(own) = account_proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+    return Some((own.to_string(), "account"));
+  }
+  if let Some(global) = global_proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+    return Some((global.to_string(), "global"));
+  }
+  None
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -962,6 +985,9 @@ pub struct AccountPageError {
 pub struct AccountProxyState {
   pub account_id: String,
   pub state: String,
+  /// "account" (own proxy) | "global" (inherited desktop global).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub source: Option<String>,
   pub label: String,
   pub exit_ip: Option<String>,
   pub message: Option<String>,
@@ -1751,5 +1777,54 @@ mod service_contract_tests {
     assert!(!acc.auto_approve_on());
     // Proxy is per-account for every service and survives.
     assert_eq!(acc.proxy_url.as_deref(), Some("socks5://127.0.0.1:1080"));
+  }
+
+  #[test]
+  fn global_proxy_inheritance_account_wins() {
+    let global = Some("socks5://127.0.0.1:1080");
+    // Own proxy wins over global.
+    assert_eq!(
+      effective_proxy(Some("http://127.0.0.1:7890"), global),
+      Some(("http://127.0.0.1:7890".to_string(), "account"))
+    );
+    // Blank own proxy inherits global.
+    assert_eq!(
+      effective_proxy(None, global),
+      Some(("socks5://127.0.0.1:1080".to_string(), "global"))
+    );
+    assert_eq!(
+      effective_proxy(Some("  "), global),
+      Some(("socks5://127.0.0.1:1080".to_string(), "global"))
+    );
+    // Neither set: direct/system, as before global proxy existed.
+    assert_eq!(effective_proxy(None, None), None);
+    assert_eq!(effective_proxy(Some(""), Some(" ")), None);
+    // Settings round-trip keeps it; absent in old stores = None.
+    let mut settings = AppSettings::default();
+    assert_eq!(settings.global_proxy_url, None);
+    settings.global_proxy_url = Some("socks5://u:p@host.example:1080".into());
+    let json = serde_json::to_string(&settings).unwrap();
+    assert!(json.contains("\"globalProxyUrl\""));
+    let back: AppSettings = serde_json::from_str(&json).unwrap();
+    assert_eq!(back.global_proxy_url, settings.global_proxy_url);
+    let old: AppSettings = serde_json::from_str("{}").unwrap();
+    assert_eq!(old.global_proxy_url, None);
+    // BackupPayload carries no settings: the global proxy can never
+    // ride a backup/sync/export payload.
+    let payload = BackupPayload {
+      version: 1,
+      exported_at_ms: 0,
+      accounts: vec![],
+      account_cookies: Default::default(),
+      group_chats: vec![],
+      external_agents: vec![],
+      quick_prompts: vec![],
+      skills: vec![],
+      plugins: vec![],
+      site_adapter_overrides: vec![],
+    };
+    let payload_json = serde_json::to_string(&payload).unwrap();
+    assert!(!payload_json.contains("globalProxyUrl"));
+    assert!(!payload_json.contains("settings"));
   }
 }

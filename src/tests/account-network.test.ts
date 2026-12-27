@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   COMMON_TIMEZONE_PRESETS,
   LOCAL_PROXY_PRESETS,
+  effectiveProxy,
   maskProxyUrl,
   normalizeProxyInput,
 } from "../shared/account-network";
@@ -44,4 +45,17 @@ test("maskProxyUrl strips credentials from display labels", () => {
   assert.equal(maskProxyUrl("socks5://alice:secret@proxy.example.com:1080"), "socks5://proxy.example.com:1080");
   assert.equal(maskProxyUrl("http://127.0.0.1:7890"), "http://127.0.0.1:7890");
   assert.ok(!maskProxyUrl("socks5://alice:secret@proxy.example.com:1080").includes("secret"));
+});
+
+test("effectiveProxy: account wins, blank inherits global, neither is direct", () => {
+  const global = "socks5://127.0.0.1:1080";
+  assert.deepEqual(effectiveProxy("http://127.0.0.1:7890", global), {
+    url: "http://127.0.0.1:7890",
+    source: "account",
+  });
+  assert.deepEqual(effectiveProxy(null, global), { url: global, source: "global" });
+  assert.deepEqual(effectiveProxy("  ", global), { url: global, source: "global" });
+  assert.equal(effectiveProxy(null, null), null);
+  assert.equal(effectiveProxy("", " "), null);
+  assert.equal(effectiveProxy(undefined, undefined), null);
 });

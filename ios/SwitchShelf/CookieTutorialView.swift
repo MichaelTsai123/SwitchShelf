@@ -337,7 +337,7 @@ struct ProxyTutorialView: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(L("What is a dedicated proxy?"))
                     .font(.title3.weight(.bold))
-                Text(L("A go-between server for one account. That account's traffic leaves through the proxy's address (its IP) instead of your phone's, like the account is sitting in another city or country. Give each account its own proxy and they no longer share one IP. Accounts without a proxy keep using your normal connection."))
+                Text(L("A go-between server for one account. That account's traffic leaves through the proxy's address (its IP) instead of your phone's, like the account is sitting in another city or country. Give each account its own proxy and they no longer share one IP. Accounts without their own proxy use the global proxy from Settings if one is set, otherwise your normal connection."))
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
@@ -391,7 +391,7 @@ struct ProxyTutorialView: View {
             step(1, "On the dashboard, long-press the account's card and tap “Dedicated proxy…”. Or tap Manage, then the … menu on the account's row. You can also paste a proxy address while adding a new account, so even the first sign-in uses it.")
             step(2, "Paste the whole line from your provider into “Paste what your provider gave you” and tap “Fill the fields from this”. Check the filled host, port, type and username look right.")
             step(3, "Tap “Test connection”. “Proxy reachable” with a time in ms means the address and password work. Anything else, fix the fields before saving — the troubleshooting below covers the usual causes.")
-            step(4, "Make sure the switch at the top is on, then Save. The account's card now shows a “Dedicated proxy” badge with the endpoint.")
+            step(4, "Make sure the switch at the top is on, then Save. The account's card now shows an “ACCOUNT PROXY” badge (accounts on the global fallback show “GLOBAL PROXY”).")
             step(5, "Open the account. Its page reloads once so everything — sign-in, chats, quota, group chats — goes through the proxy from then on. Your login is kept.")
             note("The password is stored in this iPhone's Keychain only. It is not in the cookie backup file, so after moving accounts to another device you type the proxy password there once more.")
         }
@@ -405,7 +405,7 @@ struct ProxyTutorialView: View {
             )
             problem(
                 "The account page will not load at all",
-                "That is this app refusing to fall back to your real IP when the proxy is down — by design, so the account never leaks its real location by accident. Fix the proxy, or turn its switch off to use your normal connection again."
+                "That is this app refusing to fall back to your real IP when the proxy is down — by design, so the account never leaks its real location by accident. Fix the proxy, or turn its switch off — the account then uses the global proxy if one is set in Settings, otherwise your normal connection."
             )
             problem(
                 "It asks me to sign in again",
@@ -420,14 +420,14 @@ struct ProxyTutorialView: View {
 
     private var indonesianSummary: some View {
         card(title: "Ringkasan (Bahasa Indonesia)", icon: "text.book.closed.fill", tint: .purple) {
-            step(1, "Proxy itu server perantara buat satu akun: trafik akun itu keluar lewat IP proxy, bukan IP HP kamu. Tiap akun bisa punya proxy sendiri, jadi IP-nya nggak campur.")
+            step(1, "Proxy itu server perantara buat satu akun: trafik akun itu keluar lewat IP proxy, bukan IP HP kamu. Tiap akun bisa punya proxy sendiri, jadi IP-nya nggak campur. Akun tanpa proxy sendiri memakai global proxy dari Settings kalau terpasang, kalau tidak ya koneksi biasa.")
             step(2, "Beli di provider proxy, biasanya yang residential dan static (IP tetap), pilih negara/kota dan jumlahnya sesuai akun yang mau dipisah.")
             step(3, "Provider ngasih host, port, username, password — sering dalam satu baris kayak http://user:pass@gate.example.com:8080 atau gate.example.com:8080:user:pass.")
             step(4, "Di app: long-press kartu akun → “Dedicated proxy…”, paste baris itu, tap “Fill the fields from this”, lalu “Test connection”. Kalau hasilnya “Proxy reachable”, tap Save.")
             step(5, "Buka akunnya, halamannya reload sekali, setelah itu semua trafik akun itu lewat proxy. Login tetap aman, nggak perlu login ulang kecuali Muse minta cek keamanan karena IP baru.")
             bullet("Jangan pakai proxy gratis buat akun yang sudah login: yang punya proxy bisa lihat kamu connect ke mana, IP-nya dipakai ribuan orang dan biasanya sudah kena flag/banned.")
             bullet("Password proxy disimpan di Keychain iPhone ini saja, tidak ikut file backup cookies — pindah HP, ketik ulang sekali.")
-            note("Kalau proxy mati, akunnya sengaja tidak bisa load daripada diam-diam pakai IP asli kamu. Perbaiki proxynya, atau matikan switch-nya buat balik ke koneksi biasa.")
+            note("Kalau proxy mati, akunnya sengaja tidak bisa load daripada diam-diam pakai IP asli kamu. Perbaiki proxynya, atau matikan switch-nya — akun lalu memakai global proxy kalau terpasang di Settings, kalau tidak ya koneksi biasa.")
         }
     }
 

@@ -393,16 +393,50 @@ class WebViewManager(
     private var appliedProxyKey: String? = null
     private var appliedProxyAccountId: String? = null
     private var appliedProxySettings: AccountProxySettings? = null
+    private var appliedProxySource: ProxySource? = null
     private var activeProxyRelay: LocalLoopbackProxyRelay? = null
     private val loadedProxyKey = mutableMapOf<String, String>()
     private val proxyAuthAttempts = mutableMapOf<String, Int>()
+    /** Last verified exit IP per account, with the route it was for. */
+    private val exitIpByAccount = mutableMapOf<String, Pair<String, String>>()
 
     fun proxySupported(): Boolean =
         WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)
 
+    /**
+     * The proxy [account] actually uses: its own active proxy if
+     * set, else the Settings global proxy, else direct. A saved
+     * but switched-off account proxy counts as no own proxy, so
+     * the global proxy (when set) applies — the account editor
+     * says so. An unparseable stored global proxy is flagged
+     * invalid and fails closed, never direct.
+     */
+    fun effectiveProxy(account: MuseAccount): EffectiveProxy =
+        GlobalProxyStore.effective(context, account)
+
     /** The route [account] should be on: its proxy key, or "direct". */
     fun effectiveProxyKey(account: MuseAccount): String =
-        account.proxy?.effectiveKey ?: "direct"
+        effectiveProxy(account).key
+
+    /** Cached exit IP for [account]'s current route, if checked. */
+    fun cachedExitIp(account: MuseAccount): String? =
+        exitIpByAccount[account.id]
+            ?.takeIf { it.first == effectiveProxyKey(account) }?.second
+
+    fun rememberExitIp(account: MuseAccount, exitIp: String) {
+        exitIpByAccount[account.id] = effectiveProxyKey(account) to exitIp
+    }
+
+    /** Why [account]'s page was not loaded, naming the proxy source. */
+    fun proxyApplyFailedMessage(account: MuseAccount): String =
+        if (effectiveProxy(account).invalidGlobal) {
+            "The global proxy in Settings is invalid, so this account was " +
+                "not loaded instead of using your real IP. Fix or clear " +
+                "it in Settings."
+        } else {
+            "This account's proxy could not be applied on this device, " +
+                "so its page was not loaded. Check the proxy settings."
+        }
 
     fun appliedProxyKey(): String? = appliedProxyKey
 
@@ -425,11 +459,19 @@ class WebViewManager(
      * instead of silently using the phone's real IP.
      */
     suspend fun prepareProxyFor(account: MuseAccount): Boolean {
-        val settings = account.proxy?.takeIf { it.isActive }
-        val key = settings?.effectiveKey ?: "direct"
+        val effective = effectiveProxy(account)
+        if (effective.invalidGlobal) {
+            // Fail closed: a stored-but-broken global proxy must
+            // never silently become a direct load on the real IP.
+            Log.d(NAV_TAG, "decision=global-proxy-invalid")
+            return false
+        }
+        val settings = effective.settings
+        val key = effective.key
         if (appliedProxyKey == key) {
             appliedProxyAccountId = account.id
             appliedProxySettings = settings
+            appliedProxySource = effective.source
             return true
         }
         if (!proxySupported()) {
@@ -439,6 +481,7 @@ class WebViewManager(
                 appliedProxyKey = key
                 appliedProxyAccountId = account.id
                 appliedProxySettings = null
+                appliedProxySource = null
                 return true
             }
             Log.d(NAV_TAG, "decision=proxy-unsupported")
@@ -486,7 +529,9 @@ class WebViewManager(
             appliedProxyKey = key
             appliedProxyAccountId = account.id
             appliedProxySettings = settings
-            Log.d(NAV_TAG, "decision=proxy-applied type=${settings?.type?.raw ?: "direct"}")
+            appliedProxySource = effective.source
+            Log.d(NAV_TAG, "decision=proxy-applied type=${settings?.type?.raw ?: "direct"}" +
+                " source=${effective.source?.name?.lowercase(Locale.ROOT) ?: "direct"}")
         } else {
             Log.d(NAV_TAG, "decision=proxy-apply-failed")
         }
@@ -503,9 +548,57 @@ class WebViewManager(
     fun onProxySaved(account: MuseAccount) {
         loadedProxyKey.remove(account.id)
         proxyAuthAttempts.remove(account.id)
+        exitIpByAccount.remove(account.id)
         if (appliedProxyAccountId == account.id) {
             appliedProxyKey = null
+            appliedProxySource = null
             scope.launch { prepareProxyFor(account) }
+        }
+    }
+
+    /**
+     * After the Settings global proxy is saved/cleared: every
+     * account without its own active proxy is affected. Their
+     * loaded-route keys are forgotten so the next open/use reloads
+     * under the new route; accounts with their own proxy are
+     * untouched. If an affected account owns the applied route
+     * right now (the open one), the new route is applied
+     * immediately and its live page reloads under it — or stops
+     * loading when the new route cannot be applied, rather than
+     * keep fetching on the old/direct route. Other affected live
+     * pages reload on next open: Android has one process-wide
+     * route, so they cannot all be re-routed at once without
+     * switching the route under the account in use.
+     * Callers must not call this while a group round runs.
+     */
+    fun onGlobalProxyChanged(accounts: List<MuseAccount>) {
+        val affected = accounts.filter { it.proxy?.isActive != true }
+        for (acc in affected) {
+            loadedProxyKey.remove(acc.id)
+            proxyAuthAttempts.remove(acc.id)
+            exitIpByAccount.remove(acc.id)
+            // A hidden affected page must not keep fetching on the
+            // old route; it resumes (and reloads) on next open, or
+            // when the auto-approve watcher picks it as its batch.
+            if (acc.id != appliedProxyAccountId) {
+                try { webViews[acc.id]?.onPause() } catch (e: Exception) { }
+            }
+        }
+        val applied = affected.firstOrNull { it.id == appliedProxyAccountId }
+            ?: return
+        appliedProxyKey = null
+        appliedProxySource = null
+        scope.launch {
+            val view = webViews[applied.id]
+            if (prepareProxyFor(applied)) {
+                if (view != null && view.url != null) {
+                    loadedProxyKey[applied.id] = effectiveProxyKey(applied)
+                    view.stopLoading()
+                    view.reload()
+                }
+            } else {
+                view?.stopLoading()
+            }
         }
     }
 
@@ -535,6 +628,41 @@ class WebViewManager(
             val ms = System.currentTimeMillis() - start
             "Proxy unavailable (${e.message ?: e.javaClass.simpleName}, took $ms ms)"
         }
+    }
+
+    /**
+     * "Check IP": the exit IP seen through [settings], fetched
+     * from api.ipify.org through the proxy itself (same probe as
+     * desktop; only on an explicit Test/Check IP tap, never on
+     * page loads, and never filled from a direct lookup). Null
+     * when the proxy or the probe fails.
+     */
+    suspend fun checkExitIp(
+        settings: AccountProxySettings, password: String?
+    ): String? = try {
+        withContext(Dispatchers.IO) {
+            val connection = openProxiedConnection(
+                URL("https://api.ipify.org?format=json"),
+                settings, password, "GET")
+            try {
+                if (connection.responseCode !in 200..299) null
+                else {
+                    val body = connection.inputStream.bufferedReader()
+                        .use { it.readText() }.take(200)
+                    JSONObject(body).optString("ip").trim()
+                        .takeIf { ip ->
+                            ip.isNotEmpty() && ip.length <= 45 && ip.all {
+                                it.isDigit() || it in 'a'..'f' ||
+                                    it in 'A'..'F' || it == '.' || it == ':'
+                            }
+                        }
+                }
+            } finally {
+                connection.disconnect()
+            }
+        }
+    } catch (e: Exception) {
+        null
     }
 
     /**
@@ -674,9 +802,7 @@ class WebViewManager(
                 if (webViews[account.id] !== existing) return@launch
                 val key = effectiveProxyKey(account)
                 if (!prepareProxyFor(account)) {
-                    toastOnMain(
-                        "This account's proxy could not be applied on this device, " +
-                            "so its page was not loaded. Check the proxy settings.")
+                    toastOnMain(proxyApplyFailedMessage(account))
                     existing.stopLoading()
                     return@launch
                 }
@@ -715,9 +841,7 @@ class WebViewManager(
                         loadedProxyKey[account.id] = effectiveProxyKey(account)
                         view.loadUrl(account.homeUrl)
                     } else {
-                        toastOnMain(
-                            "This account's proxy could not be applied on this device, " +
-                                "so its page was not loaded. Check the proxy settings.")
+                        toastOnMain(proxyApplyFailedMessage(account))
                     }
                 }
             }
@@ -922,15 +1046,24 @@ class WebViewManager(
                 Environment.DIRECTORY_MOVIES to "SwitchShelf/$fileName"
             else -> Environment.DIRECTORY_DOWNLOADS to fileName
         }
-        val proxySettings = store.account(accountId)?.proxy?.takeIf { it.isActive }
+        val effective = store.account(accountId)?.let { effectiveProxy(it) }
+        if (effective?.invalidGlobal == true) {
+            // Fail closed: never hand this to DownloadManager direct.
+            toast("Download failed: the global proxy in Settings is invalid. " +
+                "Fix or clear it in Settings first.")
+            return
+        }
+        val proxySettings = effective?.settings
         if (proxySettings != null) {
             // DownloadManager is a system process: it would fetch
-            // this direct, bypassing the account's proxy and leaking
-            // the real IP with the account's cookies attached. Fetch
+            // this direct, bypassing the effective proxy (the
+            // account's own, or the global one) and leaking the
+            // real IP with the account's cookies attached. Fetch
             // it ourselves through the proxy instead. (Chat
             // attachments are blob: and already travel in-page.)
             startProxiedDownload(
-                accountId, url, userAgent, fileName, mime, directory, proxySettings)
+                accountId, url, userAgent, fileName, mime, directory,
+                proxySettings, effective.source ?: ProxySource.ACCOUNT)
             return
         }
         try {
@@ -986,7 +1119,8 @@ class WebViewManager(
         fileName: String,
         mimeType: String?,
         directory: String,
-        settings: AccountProxySettings
+        settings: AccountProxySettings,
+        source: ProxySource = ProxySource.ACCOUNT
     ) {
         val session = BlobSession(
             token = UUID.randomUUID().toString(),
@@ -995,7 +1129,12 @@ class WebViewManager(
         )
         session.fileName = session.fallbackName
         synchronized(blobSessions) { blobSessions[session.token] = session }
-        toastOnMain("Downloading ${session.fileName} via this account's proxy\u2026")
+        toastOnMain(
+            if (source == ProxySource.GLOBAL) {
+                "Downloading ${session.fileName} via the global proxy\u2026"
+            } else {
+                "Downloading ${session.fileName} via this account's proxy\u2026"
+            })
         scope.launch(Dispatchers.IO) {
             try {
                 val headers = mutableMapOf<String, String>()
@@ -1047,6 +1186,9 @@ class WebViewManager(
                     session,
                     if (e.message == "too large") {
                         "File is too large to download in-app. Open the chat on desktop to save it."
+                    } else if (source == ProxySource.GLOBAL) {
+                        "Download failed via the global proxy: " +
+                            (e.message ?: e.javaClass.simpleName)
                     } else {
                         "Download failed via this account's proxy: " +
                             (e.message ?: e.javaClass.simpleName)
@@ -1508,13 +1650,17 @@ class WebViewManager(
      */
     fun purgeAccount(accountId: String) {
         authArmed.remove(accountId)
+        exitIpByAccount.remove(accountId)
         discard(accountId)
         if (appliedProxyAccountId == accountId) {
             // The deleted account owned the process route; clear it
-            // so nothing keeps leaving via its proxy.
+            // so nothing keeps leaving via its proxy. The next
+            // prepare re-applies the next account's effective route
+            // (its own proxy, the global proxy, or direct).
             appliedProxyKey = null
             appliedProxyAccountId = null
             appliedProxySettings = null
+            appliedProxySource = null
             if (proxySupported()) {
                 try {
                     ProxyController.getInstance().clearProxyOverride(

@@ -652,8 +652,13 @@ class GroupEngine(
         // guaranteed no turn with a different route is active.
         if (!webViews.prepareProxyFor(account)) {
             return fail(GroupChatStatus.FAILED,
-                "This account's proxy could not be applied on this device, so nothing was sent. " +
-                    "Check its proxy settings, or turn the proxy off for this account.")
+                if (webViews.effectiveProxy(account).invalidGlobal) {
+                    "The global proxy in Settings is invalid, so nothing was sent " +
+                        "instead of using your real IP. Fix or clear it in Settings."
+                } else {
+                    "This account's proxy could not be applied on this device, so nothing was sent. " +
+                        "Check its proxy settings, or turn the proxy off for this account."
+                })
         }
         val group = store.group(groupId) ?: return Outcome.Failed
 

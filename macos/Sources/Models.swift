@@ -303,6 +303,9 @@ struct AccountBotState: Codable, Equatable {
 struct AccountProxyState: Codable, Equatable {
   var accountId: String
   var state: String
+  /// "account" (own proxy) | "global" (inherited desktop global
+  /// proxy because the account's own proxy is blank).
+  var source: String? = nil
   var label: String
   var exitIp: String?
   var message: String?
@@ -313,6 +316,7 @@ struct AccountProxyState: Codable, Equatable {
 struct ProxyExitResult: Codable {
   var ok: Bool
   var state: String // "active" | "mismatch" | "error" | "off"
+  var source: String? = nil // "account" | "global" | nil (direct)
   var label: String
   var exitIp: String?
   var expectedIp: String?
@@ -820,11 +824,16 @@ struct AppSettings: Codable, Equatable {
   var webdav: WebDavConfig
   var autoCheckUpdates: Bool = true
   var relay: RelayConfig = RelayConfig()
+  /// Desktop global proxy: accounts with their own proxy keep it,
+  /// blank-proxy accounts inherit this, nil = direct/system.
+  /// Local-only — BackupPayload carries no settings, so it is
+  /// excluded from every backup/sync/export by construction.
+  var globalProxyUrl: String? = nil
 
   enum CodingKeys: String, CodingKey {
     case theme, language, minimizeToTray, globalShortcut, autoApprove, isolateSameProxyKeepAlive
     case sameProxyWarmLimit, pauseBackgroundConnections, desktopNotifications
-    case silentSyncIntervalMins, skillsWatchDir, downloadDir, webdav, autoCheckUpdates, relay
+    case silentSyncIntervalMins, skillsWatchDir, downloadDir, webdav, autoCheckUpdates, relay, globalProxyUrl
   }
 
   init(
@@ -842,7 +851,8 @@ struct AppSettings: Codable, Equatable {
     downloadDir: String = "",
     webdav: WebDavConfig,
     autoCheckUpdates: Bool = true,
-    relay: RelayConfig = RelayConfig()
+    relay: RelayConfig = RelayConfig(),
+    globalProxyUrl: String? = nil
   ) {
     self.theme = theme
     self.language = AppSettings.normalizedLanguage(language)
@@ -859,6 +869,7 @@ struct AppSettings: Codable, Equatable {
     self.webdav = webdav
     self.autoCheckUpdates = autoCheckUpdates
     self.relay = relay
+    self.globalProxyUrl = globalProxyUrl
   }
 
   static func normalizedLanguage(_ raw: String?) -> String {
@@ -886,6 +897,7 @@ struct AppSettings: Codable, Equatable {
     webdav = try c.decodeIfPresent(WebDavConfig.self, forKey: .webdav) ?? WebDavConfig(url: "", username: "", password: "", filename: "muse-switcher-sync.musebackup")
     autoCheckUpdates = try c.decodeIfPresent(Bool.self, forKey: .autoCheckUpdates) ?? true
     relay = try c.decodeIfPresent(RelayConfig.self, forKey: .relay) ?? RelayConfig()
+    globalProxyUrl = try c.decodeIfPresent(String.self, forKey: .globalProxyUrl)
   }
 }
 

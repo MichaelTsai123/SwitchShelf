@@ -100,6 +100,24 @@ export function normalizeProxyInput(raw: string): string {
   return trimmed;
 }
 
+export type ProxySource = "account" | "global";
+
+/**
+ * Effective proxy for an account: its own proxy if set, else the
+ * desktop global proxy if set, else none (direct/system, the
+ * pre-global-proxy behaviour). Account always wins over global.
+ */
+export function effectiveProxy(
+  accountProxyUrl: string | null | undefined,
+  globalProxyUrl: string | null | undefined
+): { url: string; source: ProxySource } | null {
+  const own = (accountProxyUrl || "").trim();
+  if (own) return { url: own, source: "account" };
+  const global = (globalProxyUrl || "").trim();
+  if (global) return { url: global, source: "global" };
+  return null;
+}
+
 /** Display label for a proxy URL with any credentials stripped. */
 export function maskProxyUrl(raw: string): string {
   try {

@@ -139,6 +139,12 @@ struct ContentView: View {
         }
         .onChange(of: store.accounts) { _, _ in refreshWatchedAccounts() }
         .onChange(of: path) { _, _ in refreshWatchedAccounts() }
+        // Global proxy saved/cleared: AccountStore already
+        // discarded affected live views, so re-mount the hidden
+        // watcher batch now — refreshWatchedAccounts recreates
+        // discarded views through the new effective route instead
+        // of leaving about:blank pages mounted until rotation.
+        .onChange(of: store.globalProxy) { _, _ in refreshWatchedAccounts() }
         .task {
             // Native watcher tick: JS timers in a hidden WKWebView can
             // be throttled, so scan + drain from here every 5s, and
@@ -713,10 +719,13 @@ struct AccountSwitcherView: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                     ServiceBadgeView(account: account)
-                    if let proxy = account.proxy {
-                        Label(proxy.badgeText, systemImage: "network")
+                    // Effective route with its source, so a global
+                    // fallback is visible in the switcher too.
+                    let effective = store.effectiveProxy(for: account)
+                    if effective.settings != nil {
+                        Label(effective.badgeText, systemImage: "network")
                             .font(.caption2.weight(.semibold))
-                            .foregroundStyle(proxy.enabled ? Color.indigo : Color.secondary)
+                            .foregroundStyle(Color.indigo)
                             .lineLimit(1)
                     }
                 }

@@ -36,9 +36,11 @@ import org.json.JSONArray
  * than [MAX_ACCOUNTS] accounts are ON, the watched batch rotates
  * every 60 seconds.
  *
- * Accounts with an active proxy are skipped: Android's proxy is
- * app-wide and this service must never fetch an account's page
- * direct, bypassing its proxy with its cookies attached.
+ * Accounts with an active effective proxy are skipped — their own
+ * proxy, or the Settings global proxy when they have none of their
+ * own: Android's proxy is app-wide and this service must never
+ * fetch an account's page direct, bypassing its proxy with its
+ * cookies attached.
  */
 class AutoApproveService : Service() {
 
@@ -168,9 +170,15 @@ class AutoApproveService : Service() {
     }
 
     private fun eligibleAccounts(): List<MuseAccount> =
-        // Muse-only feature, and proxied accounts are skipped (above).
+        // Muse-only feature, and effectively-proxied accounts are
+        // skipped (above): own proxy wins, else the global proxy,
+        // and an invalid stored global proxy also skips (fail
+        // closed, never fetch direct).
         store.accounts.filter {
-            it.isMuse && it.autoApprove && it.proxy?.isActive != true
+            it.isMuse && it.autoApprove &&
+                GlobalProxyStore.effective(this, it).let { eff ->
+                    eff.settings == null && !eff.invalidGlobal
+                }
         }
 
     /** The batch watched right now: max [MAX_ACCOUNTS], rotating. */
