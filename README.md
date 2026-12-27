@@ -32,16 +32,8 @@
 </p>
 
 <p align="center">
-  <img src="./docs/assets/screenshot-mac-split.png" alt="SwitchShelf on macOS: account sidebar with two accounts open side by side in split view" width="100%" />
+  <img src="./docs/assets/showcase.png" alt="SwitchShelf showcase: desktop split view with Claude and Muse side by side, and the iOS app in phone mockups" width="100%" />
 </p>
-
-<table>
-  <tr>
-    <td width="56%"><img src="./docs/assets/screenshot-mac-add-account.png" alt="Adding an account on macOS: service picker with Muse, Claude, ChatGPT, Gemini, DeepSeek, Instagram, TikTok, X, Threads, Facebook, Google and Custom" width="100%" /></td>
-    <td width="22%"><img src="./docs/assets/screenshot-ios.png" alt="SwitchShelf on iOS: account card stack" width="100%" /></td>
-    <td width="22%"><img src="./docs/assets/screenshot-ios-picker.png" alt="Adding an account on iOS: service picker" width="100%" /></td>
-  </tr>
-</table>
 
 **SwitchShelf** is an ultra-light native client (zero Electron / bundled
 Chromium) for **Meta Muse ([muse.ai](https://muse.ai))** that keeps

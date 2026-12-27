@@ -31,16 +31,8 @@
 </p>
 
 <p align="center">
-  <img src="./docs/assets/screenshot-mac-split.png" alt="SwitchShelf di macOS: sidebar akun dengan dua akun terbuka berdampingan dalam split view" width="100%" />
+  <img src="./docs/assets/showcase.png" alt="Showcase SwitchShelf: split view desktop dengan Claude dan Muse berdampingan, dan app iOS dalam mockup iPhone" width="100%" />
 </p>
-
-<table>
-  <tr>
-    <td width="56%"><img src="./docs/assets/screenshot-mac-add-account.png" alt="Menambah akun di macOS: picker layanan Muse, Claude, ChatGPT, Gemini, DeepSeek, Instagram, TikTok, X, Threads, Facebook, Google dan Custom" width="100%" /></td>
-    <td width="22%"><img src="./docs/assets/screenshot-ios.png" alt="SwitchShelf di iOS: stack kartu akun" width="100%" /></td>
-    <td width="22%"><img src="./docs/assets/screenshot-ios-picker.png" alt="Menambah akun di iOS: picker layanan" width="100%" /></td>
-  </tr>
-</table>
 
 **SwitchShelf** adalah klien native ultra-ringan (tanpa Electron / Chromium
 bawaan) untuk **Meta Muse ([muse.ai](https://muse.ai))** yang menaruh
