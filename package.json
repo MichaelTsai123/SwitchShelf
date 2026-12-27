@@ -1,0 +1,36 @@
+{
+  "name": "switchshelf",
+  "version": "0.1.0",
+  "description": "SwitchShelf — lightweight native multi-account containers for Muse, Claude, ChatGPT, Gemini, DeepSeek, Instagram, TikTok, X, Threads, Facebook, Google and custom sites (macOS & Windows)",
+  "scripts": {
+    "dev:ui": "vite",
+    "build:ui": "vite build",
+    "build:mobile": "vite build --config vite.mobile.config.ts && rm -rf docs/mobile && cp -R dist-mobile docs/mobile",
+    "audit:gate": "node scripts/audit-gate.mjs",
+    "typecheck": "tsc -p tsconfig.renderer.json --noEmit",
+    "build:app": "bash scripts/build-app.sh",
+    "build:dmg": "bash scripts/build-dmg.sh",
+    "build:win": "npm run audit:gate && npm run build:ui && npm run build:mobile && cd windows && npx --yes @tauri-apps/cli@2 build --bundles nsis",
+    "start": "npm run build:app && open \"dist/SwitchShelf.app\"",
+    "test": "tsc -p tsconfig.tests.json && node --test dist-tests/tests/account-network.test.js dist-tests/tests/core.test.js dist-tests/tests/group-v19.test.js dist-tests/tests/relay.test.js dist-tests/tests/usage.test.js dist-tests/tests/diagnostics.test.js dist-tests/tests/group-upgrades.test.js dist-tests/tests/shared-spaces.test.js dist-tests/tests/i18n-dom.test.js dist-tests/tests/services.test.js"
+  },
+  "keywords": [
+    "muse",
+    "meta-muse",
+    "account-manager",
+    "group-chat",
+    "skills",
+    "plugins",
+    "macos",
+    "swift",
+    "wkwebview"
+  ],
+  "license": "MIT",
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/qrcode-generator": "^0.0.16",
+    "qrcode-generator": "^2.0.4",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5"
+  }
+}

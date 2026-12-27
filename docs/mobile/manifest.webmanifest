@@ -1,0 +1,28 @@
+{
+  "name": "SwitchShelf",
+  "short_name": "SwitchShelf",
+  "description": "Connect to SwitchShelf on your desktop from your phone — Muse accounts and group chats",
+  "display": "standalone",
+  "background_color": "#f6f7f9",
+  "theme_color": "#0058d6",
+  "icons": [
+    {
+      "src": "./icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

@@ -1,0 +1,139 @@
+name: Build Linux Client (SwitchShelf)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional existing GitHub Release tag (e.g. v1.9.0) to attach the Linux packages to"
+        required: false
+        default: ""
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    # Tauri v2 / WebKitGTK 4.1 baseline. The .deb declares
+    # libwebkit2gtk-4.1-0 + libgtk-3-0 + libayatana-appindicator3-1
+    # (see windows/src-tauri/tauri.conf.json bundle.linux.deb.depends);
+    # the AppImage bundles the webview stack it can, but still needs
+    # a glibc/WebKitGTK-compatible host at runtime.
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux system dependencies (WebKitGTK / GTK / tray)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libgtk-3-dev \
+            patchelf
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust build cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: windows/src-tauri
+
+      - name: Install dependencies, run audit gate/tests, and build shared UI
+        run: |
+          npm ci
+          npm run audit:gate
+          npm run typecheck
+          npm test
+          npm run build:ui
+          npm run build:mobile
+
+      - name: Run Rust unit tests (Linux target)
+        working-directory: windows/src-tauri
+        run: cargo test --all-targets
+
+      - name: Build Linux deb + AppImage bundles
+        working-directory: windows
+        env:
+          # linuxdeploy inside the Tauri bundler is itself an AppImage;
+          # extract-and-run avoids needing FUSE on the runner.
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: |
+          npx --yes @tauri-apps/cli@2 build --bundles deb,appimage
+          test -n "$(find src-tauri/target/release/bundle -name '*.deb' -print -quit)"
+          test -n "$(find src-tauri/target/release/bundle -name '*.AppImage' -print -quit)"
+          js_assets=$(find src-tauri/target/release/mobile/assets -name '*.js' 2>/dev/null | head -n 1)
+          css_assets=$(find src-tauri/target/release/mobile/assets -name '*.css' 2>/dev/null | head -n 1)
+          if [ -z "$js_assets" ] || [ -z "$css_assets" ]; then
+            echo "Bundled mobile/assets/*.js or *.css missing in Linux release output (check tauri.conf.json resources mapping)" >&2
+            exit 1
+          fi
+
+      - name: Package standardized Linux artifacts & checksums
+        run: |
+          ver=$(node -p "require('./package.json').version")
+          mkdir -p dist-linux
+          deb=$(find windows/src-tauri/target/release/bundle/deb -name '*.deb' | head -n 1)
+          appimage=$(find windows/src-tauri/target/release/bundle/appimage -name '*.AppImage' | head -n 1)
+          if [ -z "$deb" ] || [ -z "$appimage" ]; then
+            echo "deb or AppImage bundle not found" >&2
+            find windows/src-tauri/target/release/bundle -type f >&2 || true
+            exit 1
+          fi
+          deb_out="SwitchShelf-$ver-Linux-amd64.deb"
+          appimage_out="SwitchShelf-$ver-Linux-x86_64.AppImage"
+          cp "$deb" "dist-linux/$deb_out"
+          cp "$appimage" "dist-linux/$appimage_out"
+          chmod +x "dist-linux/$appimage_out"
+          cd dist-linux
+          sha256sum "$deb_out" > "$deb_out.sha256"
+          sha256sum "$appimage_out" > "$appimage_out.sha256"
+          ls -lh
+          cat ./*.sha256
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: switchshelf-linux-x64
+          path: dist-linux/*
+          if-no-files-found: error
+
+      - name: Upload to GitHub Release (if release exists)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=""
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            tag="${{ github.ref_name }}"
+          elif [ "${{ inputs.release_tag }}" != "" ]; then
+            tag="${{ inputs.release_tag }}"
+          fi
+          if [ -z "$tag" ]; then
+            echo "No release tag specified; skipping release upload."
+            exit 0
+          fi
+          if ! gh release view "$tag" > /dev/null 2>&1; then
+            echo "Release $tag does not exist yet; skipping release upload (download from workflow artifacts instead)."
+            exit 0
+          fi
+          gh release upload "$tag" dist-linux/* --clobber
+          echo "Uploaded Linux deb + AppImage (+ .sha256) to GitHub Release $tag"

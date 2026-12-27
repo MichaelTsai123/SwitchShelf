@@ -1,0 +1,46 @@
+# Dependencies / build output
+node_modules/
+dist/
+dist-renderer/
+dist-mobile/
+dist-tests/
+dist-windows/
+dist-release/
+dist/release-*/
+dist-ipa/
+Payload/
+build/
+*.log
+.DS_Store
+
+# Local instruction notes, never part of the repo
+CARA-PAKAI*.txt
+
+# Account backups are full logins — never commit
+*.musebackup
+muse-accounts-*.json
+switchshelf-accounts-*.json
+
+# Generated icon intermediates (icons/logo.webp + icon*.png are committed)
+icons/AppIcon.iconset/
+icons/dmg-bg.png
+
+# Windows / Linux (Tauri)
+windows/src-tauri/target/
+linux/src-tauri/target/
+
+# iOS / Xcode
+xcuserdata/
+**/xcuserdata/
+*.xcuserstate
+DerivedData/
+*.xcarchive
+*.ipa
+
+# Android signing keys — never commit a keystore
+*.jks
+*.keystore
+
+# Android build artifacts
+*.apk
+android-test-apk/
