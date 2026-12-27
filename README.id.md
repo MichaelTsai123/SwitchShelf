@@ -15,7 +15,7 @@
 > (lisensi MIT — upstream yang membangun klien desktop, pelacakan kuota, grup
 > chat desktop, Phone Link / Muse Relay, tools `SKILL.md`, plugin,
 > sinkronisasi WebDAV/terenkripsi, proxy per akun, dan auto-update), lewat
-> fork Gregorious
+> fork Fallahi Bagaskara
 > [fallahibagaskara/muse-switcher](https://github.com/fallahibagaskara/muse-switcher)
 > ("Muse Switcher"), yang menambahkan antarmuka English/Bahasa Indonesia,
 > dashboard home, backup cookie biasa, aplikasi native iOS dan Android,
@@ -115,7 +115,7 @@ dan script `package.json` (`npm run build:app`, `npm run build:win`,
 
 MIT — lihat [`LICENSE`](./LICENSE). Karya asli © kontributor muse-switcher
 ([lucaisgrowing/muse-switcher](https://github.com/lucaisgrowing/muse-switcher));
-fork Muse Switcher dan SwitchShelf oleh Gregorious
+fork Muse Switcher dan SwitchShelf oleh Fallahi Bagaskara
 ([fallahibagaskara](https://github.com/fallahibagaskara)). SwitchShelf adalah
 klien open-source independen dan tidak berafiliasi dengan Meta.
 

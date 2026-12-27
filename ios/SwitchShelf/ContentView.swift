@@ -34,7 +34,7 @@ struct ContentView: View {
     /// Switcher sheet lives at the ROOT, not inside the account
     /// screen being left. Fix1 kept the pending pick in the account
     /// screen's @State and applied it in that sheet's onDismiss;
-    /// the pick still did not move (Gregorious, 2026-12-17) because
+    /// the pick still did not move (Fallahi Bagaskara, 2026-12-17) because
     /// applying it replaced the navigation path [A] -> [B] in place
     /// and NavigationStack keeps the existing destination when the
     /// stack depth does not change. Now the sheet and the pending

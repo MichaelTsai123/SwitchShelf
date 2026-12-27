@@ -270,7 +270,7 @@ enum CookieSync {
 /// siteAdapterOverrides, which iOS does not have and exports empty
 /// (desktop decodes them as required arrays, so they must exist).
 ///
-/// Per Gregorious's standing decision, auto-approve mode and proxy
+/// Per Fallahi Bagaskara's standing decision, auto-approve mode and proxy
 /// settings are local to each device: export always writes
 /// autoApprove off and no proxyUrl, and import ignores both fields
 /// even when a desktop backup carries them. Imported accounts

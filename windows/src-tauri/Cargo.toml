@@ -2,7 +2,7 @@
 name = "switchshelf"
 version = "0.1.0"
 description = "SwitchShelf — isolated multi-account containers for Muse, Claude, ChatGPT, Gemini, DeepSeek, Instagram, TikTok, X, Threads, Facebook, Google and custom sites (Windows & Linux)"
-authors = ["fallahibagaskara"]
+authors = ["Fallahi Bagaskara"]
 edition = "2021"
 rust-version = "1.82"
 

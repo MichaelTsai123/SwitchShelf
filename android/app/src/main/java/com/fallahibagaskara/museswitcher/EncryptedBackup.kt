@@ -37,7 +37,7 @@ import javax.crypto.spec.SecretKeySpec
  * each account record additionally carries serviceId/homeUrl (absent
  * in old files = muse / https://muse.ai/).
  *
- * Local-per-device rule (Gregorious): auto-approve and proxy settings
+ * Local-per-device rule (Fallahi Bagaskara): auto-approve and proxy settings
  * never travel. Desktop strips auto-approve but DOES carry proxyUrl;
  * Android deliberately omits proxyUrl on export and ignores both
  * fields on import, so an imported account starts OFF and direct.

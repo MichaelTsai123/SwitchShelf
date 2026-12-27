@@ -15,7 +15,7 @@
 > (MIT licensed — upstream built the desktop clients, quota tracking, desktop
 > group chats, Phone Link / Muse Relay, `SKILL.md` tools, plugins,
 > WebDAV/encrypted sync, per-account proxies, and auto-update), through
-> Gregorious's fork
+> Fallahi Bagaskara's fork
 > [fallahibagaskara/muse-switcher](https://github.com/fallahibagaskara/muse-switcher)
 > ("Muse Switcher"), which added the English/Bahasa Indonesia interface,
 > dashboard home, plain cookie backup, native iOS and Android apps,
@@ -127,6 +127,6 @@ and `package.json` scripts (`npm run build:app`, `npm run build:win`,
 
 MIT — see [`LICENSE`](./LICENSE). Original work © the muse-switcher
 contributors ([lucaisgrowing/muse-switcher](https://github.com/lucaisgrowing/muse-switcher));
-Muse Switcher fork and SwitchShelf by Gregorious
+Muse Switcher fork and SwitchShelf by Fallahi Bagaskara
 ([fallahibagaskara](https://github.com/fallahibagaskara)). SwitchShelf is an
 independent open-source client and is not affiliated with Meta.

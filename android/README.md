@@ -198,6 +198,6 @@ artifact without making a release.
 MIT, same as the rest of this repository — see [`../LICENSE`](../LICENSE).
 SwitchShelf descends from
 [lucaisgrowing/muse-switcher](https://github.com/lucaisgrowing/muse-switcher)
-through Gregorious's Muse Switcher fork; the original project and its
+through Fallahi Bagaskara's Muse Switcher fork; the original project and its
 authors are credited in full, and the Android app follows the same
 license and attribution.
