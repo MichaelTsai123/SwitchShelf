@@ -1057,7 +1057,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       ctx.setAllowsAntialiasing(true)
       ctx.setShouldAntialias(true)
 
-      // Option A: Stacked multi-account card silhouette with the official Muse cursive 'm' cut out of the front card.
+      // Option A: Stacked multi-account card silhouette with the SwitchShelf 'S' cut out of the front card.
       // 1) Back card peeking out top-right (AppKit bottom-left origin: high x, high y)
       let backPath = CGMutablePath()
       backPath.move(to: CGPoint(x: 5.8, y: 15.8))
@@ -1082,21 +1082,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       ctx.setFillColor(NSColor.black.cgColor)
       ctx.fillPath()
 
-      // 3) Knock out the official Muse cursive 'm' inside the front card
+      // 3) Knock out the SwitchShelf 'S' inside the front card
       let box = CGRect(x: 2.85, y: 4.15, width: 9.5, height: 6.9)
       func pt(_ nx: CGFloat, _ ny: CGFloat) -> CGPoint {
         CGPoint(x: box.minX + nx * box.width, y: box.maxY - ny * box.height)
       }
 
       let mPath = CGMutablePath()
-      mPath.move(to: pt(0.03, 0.42))
-      mPath.addCurve(to: pt(0.22, 0.12), control1: pt(0.08, 0.25), control2: pt(0.16, 0.12))
-      mPath.addCurve(to: pt(0.16, 0.86), control1: pt(0.26, 0.12), control2: pt(0.17, 0.62))
-      mPath.addCurve(to: pt(0.51, 0.17), control1: pt(0.22, 0.66), control2: pt(0.41, 0.17))
-      mPath.addCurve(to: pt(0.45, 0.86), control1: pt(0.56, 0.17), control2: pt(0.46, 0.64))
-      mPath.addCurve(to: pt(0.79, 0.26), control1: pt(0.51, 0.66), control2: pt(0.70, 0.26))
-      mPath.addCurve(to: pt(0.75, 0.84), control1: pt(0.84, 0.26), control2: pt(0.73, 0.68))
-      mPath.addCurve(to: pt(0.97, 0.56), control1: pt(0.78, 0.90), control2: pt(0.90, 0.72))
+      mPath.move(to: pt(0.82, 0.16))
+      mPath.addCurve(to: pt(0.30, 0.10), control1: pt(0.62, 0.02), control2: pt(0.38, 0.04))
+      mPath.addCurve(to: pt(0.72, 0.52), control1: pt(0.22, 0.20), control2: pt(0.40, 0.36))
+      mPath.addCurve(to: pt(0.24, 0.92), control1: pt(0.94, 0.64), control2: pt(0.62, 0.98))
 
       ctx.saveGState()
       ctx.setBlendMode(.clear)

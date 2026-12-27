@@ -1,6 +1,6 @@
 [package]
 name = "switchshelf"
-version = "0.1.0"
+version = "0.1.1"
 description = "SwitchShelf — isolated multi-account containers for Muse, Claude, ChatGPT, Gemini, DeepSeek, Instagram, TikTok, X, Threads, Facebook, Google and custom sites (Windows & Linux)"
 authors = ["Fallahi Bagaskara"]
 edition = "2021"

@@ -3,7 +3,7 @@ import AppKit
 import CoreGraphics
 import Foundation
 
-// Renders a crisp Retina (1320x840 px = 660x420 pt @2x) Muse Atelier DMG installer background.
+// Renders a crisp Retina (1320x840 px = 660x420 pt @2x) SwitchShelf DMG installer background.
 let args = CommandLine.arguments
 let outPath = args.count > 1 ? args[1] : "icons/dmg-bg.png"
 let versionLabel = args.count > 2 ? args[2] : ""
@@ -47,7 +47,7 @@ ctx.scaleBy(x: 1, y: -1)
 
 let cs = CGColorSpaceCreateDeviceRGB()
 
-// 1. Warm Muse Atelier ivory gradient background
+// 1. Warm ivory gradient background
 let bgColors = [
   CGColor(colorSpace: cs, components: [0.973, 0.965, 0.945, 1.0])!,
   CGColor(colorSpace: cs, components: [0.941, 0.929, 0.898, 1.0])!,
@@ -84,7 +84,7 @@ while gx < widthPt {
   gx += 20
 }
 
-// 3. Top header pill ("Muse Switcher · macOS Native")
+// 3. Top header pill ("SwitchShelf · macOS")
 let pillW: CGFloat = versionLabel.isEmpty ? 210 : 254
 let pillH: CGFloat = 30
 let pillRect = CGRect(x: (widthPt - pillW) / 2, y: 30, width: pillW, height: pillH)
@@ -100,23 +100,18 @@ ctx.setLineWidth(1.0)
 ctx.addPath(pillPath)
 ctx.strokePath()
 
-// Small cursive 'm' emblem inside header pill
-let mBox = CGRect(x: pillRect.minX + 13, y: pillRect.minY + 8, width: 18, height: 14)
-let mPath = CGMutablePath()
-mPath.move(to: CGPoint(x: mBox.minX + 0.5, y: mBox.minY + 9.5))
-mPath.addCurve(to: CGPoint(x: mBox.minX + 4.5, y: mBox.minY + 2.0), control1: CGPoint(x: mBox.minX + 1.8, y: mBox.minY + 5.0), control2: CGPoint(x: mBox.minX + 3.2, y: mBox.minY + 2.0))
-mPath.addCurve(to: CGPoint(x: mBox.minX + 3.5, y: mBox.minY + 12.0), control1: CGPoint(x: mBox.minX + 5.4, y: mBox.minY + 2.0), control2: CGPoint(x: mBox.minX + 3.2, y: mBox.minY + 9.5))
-mPath.addCurve(to: CGPoint(x: mBox.minX + 9.6, y: mBox.minY + 3.0), control1: CGPoint(x: mBox.minX + 4.8, y: mBox.minY + 9.0), control2: CGPoint(x: mBox.minX + 7.8, y: mBox.minY + 3.0))
-mPath.addCurve(to: CGPoint(x: mBox.minX + 8.6, y: mBox.minY + 12.0), control1: CGPoint(x: mBox.minX + 10.6, y: mBox.minY + 3.0), control2: CGPoint(x: mBox.minX + 8.3, y: mBox.minY + 9.5))
-mPath.addCurve(to: CGPoint(x: mBox.minX + 14.2, y: mBox.minY + 4.4), control1: CGPoint(x: mBox.minX + 9.8, y: mBox.minY + 9.2), control2: CGPoint(x: mBox.minX + 12.6, y: mBox.minY + 4.4))
-mPath.addCurve(to: CGPoint(x: mBox.minX + 13.6, y: mBox.minY + 11.8), control1: CGPoint(x: mBox.minX + 15.2, y: mBox.minY + 4.4), control2: CGPoint(x: mBox.minX + 13.2, y: mBox.minY + 9.8))
-mPath.addCurve(to: CGPoint(x: mBox.minX + 17.5, y: mBox.minY + 8.2), control1: CGPoint(x: mBox.minX + 14.3, y: mBox.minY + 12.6), control2: CGPoint(x: mBox.minX + 16.2, y: mBox.minY + 10.2))
-ctx.addPath(mPath)
-ctx.setStrokeColor(CGColor(colorSpace: cs, components: [0.0, 0.345, 0.84, 1.0])!)
-ctx.setLineWidth(2.1)
-ctx.setLineCap(.round)
-ctx.setLineJoin(.round)
-ctx.strokePath()
+// SwitchShelf v2 logo inside header pill (exact master artwork, un-flipped)
+let masterPath = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
+  .deletingLastPathComponent().appendingPathComponent("icons/icon1024.png").path
+if let logo = NSImage(contentsOfFile: masterPath),
+   let cgLogo = logo.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+  ctx.saveGState()
+  let box = CGRect(x: pillRect.minX + 10, y: pillRect.minY + 5, width: 20, height: 20)
+  ctx.translateBy(x: box.minX, y: box.maxY)
+  ctx.scaleBy(x: 1, y: -1)
+  ctx.draw(cgLogo, in: CGRect(x: 0, y: 0, width: box.width, height: box.height))
+  ctx.restoreGState()
+}
 
 // Helper for drawing upright text inside our top-left flipped CGContext
 func drawCenteredText(_ text: String, at center: CGPoint, font: NSFont, color: NSColor) {
@@ -130,7 +125,7 @@ func drawCenteredText(_ text: String, at center: CGPoint, font: NSFont, color: N
   ctx.restoreGState()
 }
 
-let titleText = versionLabel.isEmpty ? "Muse Switcher · macOS" : "Muse Switcher  v\(versionLabel)"
+let titleText = versionLabel.isEmpty ? "SwitchShelf · macOS" : "SwitchShelf  v\(versionLabel)"
 drawCenteredText(
   titleText,
   at: CGPoint(x: pillRect.midX + 12, y: pillRect.midY),
@@ -204,7 +199,7 @@ ctx.restoreGState()
 
 // Small badge above arrow
 drawCenteredText(
-  "拖入安装",
+  "Drag to install",
   at: CGPoint(x: 330, y: 168),
   font: NSFont.systemFont(ofSize: 12, weight: .semibold),
   color: NSColor(calibratedRed: 0.0, green: 0.35, blue: 0.84, alpha: 0.95)
@@ -212,13 +207,13 @@ drawCenteredText(
 
 // 6. Crisp footer instruction
 drawCenteredText(
-  "将左侧 Muse Switcher 拖入右侧「应用程序」即可完成安装",
+  "Drag SwitchShelf into Applications to install",
   at: CGPoint(x: widthPt / 2, y: 344),
   font: NSFont.systemFont(ofSize: 13.5, weight: .medium),
   color: NSColor(calibratedRed: 0.22, green: 0.26, blue: 0.34, alpha: 0.95)
 )
 drawCenteredText(
-  "Drag Muse Switcher into Applications to install",
+  "Seret SwitchShelf ke Applications untuk memasang",
   at: CGPoint(x: widthPt / 2, y: 366),
   font: NSFont.systemFont(ofSize: 11.5, weight: .regular),
   color: NSColor(calibratedRed: 0.42, green: 0.46, blue: 0.54, alpha: 0.85)
