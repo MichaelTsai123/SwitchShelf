@@ -34,8 +34,13 @@ check("manifest: launcher MainActivity, no backup", ".MainActivity" in man and '
 gradle = (ROOT/"app/build.gradle.kts").read_text()
 check("universal APK: no abiFilters / ndk / splits",
       not re.search(r"abiFilters|ndk\s*\{|splits\s*\{", gradle))
-check("SwitchShelf version 0.1.0/1, min26 target35",
-      all(s in gradle for s in ('versionName = "0.1.0"',"versionCode = 1","minSdk = 26","targetSdk = 35","compileSdk = 35")))
+_vn = re.search(r'versionName = "([0-9]+\.[0-9]+\.[0-9]+)"', gradle)
+_vc = re.search(r"versionCode = ([0-9]+)", gradle)
+_pkg = json.loads((ROOT.parent/"package.json").read_text()) if (ROOT.parent/"package.json").exists() else {}
+check("SwitchShelf version matches package.json, versionCode >= 1, min26 target35",
+      bool(_vn) and bool(_vc) and int(_vc.group(1)) >= 1
+      and _vn.group(1) == _pkg.get("version")
+      and all(s in gradle for s in ("minSdk = 26","targetSdk = 35","compileSdk = 35")))
 check("applicationId switchshelf, label SwitchShelf, namespace kept",
       'applicationId = "com.fallahibagaskara.switchshelf"' in gradle
       and 'namespace = "com.fallahibagaskara.museswitcher"' in gradle
