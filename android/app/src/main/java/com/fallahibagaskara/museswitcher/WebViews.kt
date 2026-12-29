@@ -731,7 +731,9 @@ class WebViewManager(
         webViews[accountId]?.evaluateJavascript(
             "window.__museAutoApprove = ${if (on) "true" else "false"};" +
             "window.__museAutoApproveFull = " +
-            "${if (on && full) "true" else "false"};", null)
+            "${if (on && full) "true" else "false"};" +
+            "if (typeof window.__museAutoApproveModeChanged === 'function')" +
+            " window.__museAutoApproveModeChanged();", null)
     }
 
     /**
@@ -758,6 +760,7 @@ class WebViewManager(
             org.json.JSONObject.quote(lastChat) + ";" +
             "if (typeof window.__museScanAutoApprove === 'function')" +
             " window.__museScanAutoApprove();", null)
+        webViews[accountId]?.let { AutoApproveService.traceScan(context, it, background = false) }
     }
 
     /**

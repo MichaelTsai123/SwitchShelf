@@ -67,6 +67,45 @@ class AutoApproveService : Service() {
             context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                 .getBoolean(KEY_ENABLED, false)
 
+        // Debug builds only. The WebView can supply arbitrary data, so
+        // whitelist reasons and bound numeric fields before logging.
+        // No account ID/name, URL, DOM text, button label, or fingerprint.
+        internal fun traceScan(context: Context, view: WebView, background: Boolean) {
+            if ((context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) return
+            val src = if (background) "service" else "activity"
+            val viewId = System.identityHashCode(view)
+            val tag = "SwitchShelfAA"
+            android.util.Log.d(tag, "src=$src view=$viewId event=scan_dispatched")
+            view.evaluateJavascript(
+                "typeof window.__museAutoApproveDrainDiagnostics === 'function' " +
+                    "? JSON.stringify(window.__museAutoApproveDrainDiagnostics()) : null"
+            ) { raw ->
+                try {
+                    if ((raw?.length ?: 0) > 50000) return@evaluateJavascript
+                    val text = org.json.JSONTokener(raw ?: "null").nextValue() as? String
+                    if (text == null) {
+                        android.util.Log.d(tag, "src=$src view=$viewId event=watcher_missing")
+                        return@evaluateJavascript
+                    }
+                    val events = JSONArray(text)
+                    android.util.Log.d(tag, "src=$src view=$viewId event=js_callback")
+                    val reasons = setOf("long_over_limit", "long_ambiguous_scope", "long_missing_request",
+                        "long_manual_shape", "filtered_danger", "mode_changed", "button_cooldown",
+                        "rate_limited", "click_dispatched", "manual_suppressed", "panel_dead")
+                    for (n in 0 until minOf(events.length(), 100)) {
+                        val event = events.optJSONObject(n) ?: continue
+                        val reason = event.optString("reason")
+                        if (reason !in reasons) continue
+                        val chars = event.optInt("chars").coerceIn(0, 30001)
+                        val buttons = event.optInt("buttons").coerceIn(0, 100)
+                        android.util.Log.d(tag, "src=$src view=$viewId event=$reason chars=$chars buttons=$buttons")
+                    }
+                } catch (_: Exception) {
+                    android.util.Log.d(tag, "src=$src view=$viewId event=diagnostic_unavailable")
+                }
+            }
+        }
+
         fun lastUrlKey(accountId: String) = "last_url_$accountId"
 
         fun saveLastUrl(context: Context, accountId: String, url: String?) {
@@ -279,6 +318,7 @@ class AutoApproveService : Service() {
                             org.json.JSONObject.quote(lastChat) + ";" +
                             "if (typeof window.__museScanAutoApprove === 'function')" +
                             " window.__museScanAutoApprove();", null)
+                        traceScan(this@AutoApproveService, view, background = true)
                         drainLog(id, view)
                     } catch (e: Exception) { }
                 }
