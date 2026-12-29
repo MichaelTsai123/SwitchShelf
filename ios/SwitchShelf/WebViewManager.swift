@@ -445,7 +445,8 @@ final class WebViewManager: ObservableObject {
         else { return }
         webView.evaluateJavaScript(
             "window.__museAutoApprove = \(enabled ? "true" : "false");"
-                + "window.__museAutoApproveFull = \(enabled && full ? "true" : "false");",
+                + "window.__museAutoApproveFull = \(enabled && full ? "true" : "false");"
+                + "if (typeof window.__museAutoApproveModeChanged === 'function') window.__museAutoApproveModeChanged();",
             completionHandler: nil)
     }
 
@@ -1399,6 +1400,7 @@ enum AutoApproveScript {
     if (window.__museAutoApproveInstalled) {
       window.__museAutoApprove = __MUSE_AUTO_APPROVE_INITIAL__;
       window.__museAutoApproveFull = __MUSE_AUTO_APPROVE_FULL__;
+      if (typeof window.__museAutoApproveModeChanged === 'function') window.__museAutoApproveModeChanged();
       return;
     }
     window.__museAutoApproveInstalled = true;
@@ -1572,7 +1574,7 @@ enum AutoApproveScript {
     // already inspected, so the same card is recognised if its
     // sheet is seen again.
     const manualFingerprints = new Set();
-    let lastSeenFull = null;
+    let lastSeenMode = null;
     let lastChatNavAt = 0;
     let rootNoPanelSince = 0;
     let noEntrySince = 0;
@@ -1670,10 +1672,100 @@ enum AutoApproveScript {
       const r = b.getBoundingClientRect();
       return r.width >= 8 && r.height >= 8;
     };
+    // Keep the original short-card limits. Long text is supported only
+    // in an identifiable, isolated approval card or dialog, not in a
+    // whole chat, panel, queue, or an arbitrary ancestor of a button.
+    const LONG_MAX_TEXT = 30000;
+    const LONG_REJECT_RE = /^(?:deny|reject|decline|don['’]t allow|do not allow|拒绝|拒絕|不允许|不允許|不批准|不核可|不同意)$/i;
+    const LONG_CARD_MARKER_RE = /^(?:(?:tool[-_])?(?:approval|permission)[-_](?:card|request|dialog)|tool[-_]approval|permission[-_]request)$/i;
+    const LONG_REQUEST_RE = /^(?:allow\s+.{1,80}?\s+to\b|(?:your assistant|muse)\s+(?:wants to|would like to|needs approval to)\b|(?:approval|permission) (?:request|required|needed)\b|request(?:ing)? (?:your )?(?:approval|permission)\b|(?:do you want to|would you like to) allow\b|(?:是否|要)(?:允许|允許|批准|核可|授权|授權)|(?:允许|允許|核可)\s*muse|(?:需要|请求|請求|等待|待)(?:你的|您的)?(?:批准|核可|授权|授權|允许|允許|审批|審批|确认|確認)|(?:你的助手|你的助理|助手|助理|Muse)\s*想要)/i;
+    const scopeText = (box) => (box.innerText || box.textContent || '').trim();
+    const allScopeText = (box) => (box.textContent || '').trim();
+    const scopeLength = (box) => Math.max(scopeText(box).length, allScopeText(box).length);
+    // textContent joins adjacent nodes without spaces; scanning it alone
+    // can turn a hidden "password" into "descriptionpasswordAllow".
+    const separatedScopeText = (box) => {
+      const walker = document.createTreeWalker(box, 4); // SHOW_TEXT
+      const parts = [];
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        const text = (node.nodeValue || '').trim();
+        if (text) parts.push(text);
+      }
+      return parts.join(' ');
+    };
+    const isLongBoundary = (box) => {
+      const role = box.getAttribute('role') || '';
+      if (role === 'dialog' || role === 'alertdialog' || box.tagName === 'DIALOG'
+          || box.getAttribute('aria-modal') === 'true') return true;
+      const markers = [box.getAttribute('data-testid') || '', ...Array.from(box.classList || [])];
+      return markers.some((marker) => LONG_CARD_MARKER_RE.test(marker));
+    };
+    const nearestBoundary = (btn) => {
+      let parent = btn.parentElement;
+      for (let depth = 0; depth < 8 && parent && parent !== document.body; depth++) {
+        if (isLongBoundary(parent)) return parent;
+        parent = parent.parentElement;
+      }
+      return null;
+    };
+    // Shared structural test for all long-card paths (click, manual,
+    // pending). A generic settings dialog or multi-card queue cannot
+    // acquire manual suppression just because some text mentions approval.
+    const inspectLongCard = (box) => {
+      if (!isLongBoundary(box) || !isNotHidden(box)) return null;
+      const chars = scopeLength(box);
+      // Disabled visible controls still count towards ambiguity.
+      const controls = Array.from(box.querySelectorAll('button, [role="button"]')).filter(isNotHidden);
+      const affirmatives = controls.filter((b) => APPROVE_BTN_RE.test(getLbl(b))
+        || PUBLISH_BTN_RE.test(getLbl(b)) || ARCHIVE_BTN_RE.test(getLbl(b)));
+      const negatives = controls.filter((b) => LONG_REJECT_RE.test(getLbl(b)));
+      if (controls.length < 2 || controls.length > 4 || affirmatives.length !== 1
+          || negatives.length !== 1 || nearestBoundary(affirmatives[0]) !== box
+          || nearestBoundary(negatives[0]) !== box) {
+        return null;
+      }
+      const btn = affirmatives[0];
+      const txt = scopeText(box);
+      // Only the first independent content line can establish request
+      // intent. A match buried in code, settings, or a button label
+      // is not evidence that the container is an approval card.
+      const head = cardContext(txt, controls).split(/\n+/)[0] || '';
+      if (!LONG_REQUEST_RE.test(head.slice(0, 240))) {
+        return null;
+      }
+      return { btn, txt, allText: allScopeText(box), head: head.slice(0, 240), controls, chars,
+        reject: negatives[0] };
+    };
+    const vetLongCard = (card) => {
+      if (!card) return null;
+      const { btn, txt, allText, head, chars, reject } = card;
+      if (chars > LONG_MAX_TEXT) return null;
+      // The extended path is for exact one-time Allow/Approve only.
+      // Permanent grants, publish/archive action labels, other
+      // affirmative labels, forms and disabled controls remain manual.
+      if (!SINGLE_APPROVE_BTN_RE.test(getLbl(btn)) || !isClickable(btn)
+          || !isClickable(reject) || nearestBoundary(btn).querySelector('input, textarea, select, [contenteditable="true"]')) {
+        return null;
+      }
+      const kind = ARCHIVE_CONTEXT_RE.test(txt) && /\ballow\s+.{0,40}?\bto\s+archive\b/i.test(txt) ? 'archive' : 'single';
+      // Scan both representations in Filtered; do not truncate the body
+      // or allow hidden/collapsed danger words to bypass the existing rules.
+      // For extended cards a random "post"/"upload" token deep in
+      // code cannot turn a delete-bearing request into a publish task.
+      // Keep the existing exception only for an explicit publish title.
+      const separated = separatedScopeText(nearestBoundary(btn));
+      const buriedDelete = window.__museAutoApproveFull !== true && kind !== 'archive'
+        && (DELETE_RE.test(txt) || DELETE_RE.test(allText) || DELETE_RE.test(separated)) && !PUBLISH_RE.test(head);
+      if (isDanger(txt, kind) || isDanger(allText, kind) || isDanger(separated, kind) || buriedDelete) {
+        return null;
+      }
+      return btn;
+    };
     // One approval scope -> the single vetted button, or null.
     const vetApprovalScope = (box, maxText) => {
-      const txt = (box.innerText || box.textContent || '').trim();
-      if (!txt || txt.length > maxText) return null;
+      const txt = scopeText(box);
+      if (!txt) return null;
+      if (scopeLength(box) > maxText) return vetLongCard(inspectLongCard(box));
       // A card with fields is a form (credentials, amounts, recipients),
       // never a plain tool approval — in Full mode too.
       if (box.querySelector('input, textarea, select, [contenteditable="true"]')) return null;
@@ -1688,6 +1780,9 @@ enum AutoApproveScript {
       // photo, Post + Share, Archive + Allow...) are ambiguous and
       // stay manual.
       if (singles.length + publishes.length + archives.length !== 1) return null;
+      const target = singles[0] || publishes[0] || archives[0];
+      const boundary = nearestBoundary(target);
+      if (boundary && scopeLength(boundary) > maxText) return null;
       // An Allow/Approve card whose request is archiving gets the same
       // Filtered danger rules as an Archive-labelled card, so the
       // label form is never stricter/looser than the Allow form.
@@ -1715,7 +1810,7 @@ enum AutoApproveScript {
       } else if (!PROMPT_RE.test(txt)) return null;
       return singles[0] || publishes[0] || archives[0];
     };
-    const findApprovalTarget = () => {
+    const findApprovalTarget = (eligible = () => true) => {
       const host = (location.hostname || '').toLowerCase();
       if (location.protocol !== 'https:' || window !== window.top) return null;
       if (host !== 'muse.ai' && !host.endsWith('.muse.ai')) return null;
@@ -1725,7 +1820,7 @@ enum AutoApproveScript {
         if (hasLayout() && (r.width < 120 || r.height < 40)) continue;
         if (!isNotHidden(box)) continue;
         const hit = vetApprovalScope(box, 2500);
-        if (hit) return hit;
+        if (hit && eligible(hit)) return hit;
       }
       // Inline tool-approval card or "Needs review" sheet: start from an
       // exact one-time Allow/Approve (or publish-action) button
@@ -1743,7 +1838,7 @@ enum AutoApproveScript {
         let parent = btn.parentElement;
         for (let depth = 0; depth < 8 && parent && parent !== document.body; depth++) {
           const hit = vetApprovalScope(parent, 2500);
-          if (hit === btn) return btn;
+          if (hit === btn && eligible(btn)) return btn;
           if (hit) break;
           parent = parent.parentElement;
         }
@@ -1757,14 +1852,15 @@ enum AutoApproveScript {
     // be small and hold no Allow/Deny pair — that would be the sheet
     // itself, not the bar. A bare "Review" button elsewhere in the
     // UI (no needs-review context) never qualifies.
-    const NEEDS_REVIEW_RE = /\bneeds? (?:your )?review\b|\bwaiting for (?:your )?(?:review|approval|confirmation)\b|\bawaiting (?:your )?(?:review|approval)\b|\bpending (?:approval|review)\b|\breview (?:needed|required)\b|需要审核|需要審核|待审核|待審核|等待确认|等待確認|待确认|待確認|待核可/i;
+    const NEEDS_REVIEW_RE = /\bneeds? (?:your )?review\b|\bwaiting for (?:your )?(?:review|approval|confirmation)\b|\bawaiting (?:your )?(?:review|approval)\b|\bpending (?:approval|review)\b|\breview (?:needed|required)\b|需要审核|需要審核|待审核|待審核|等待确认|等待確認|待确认|待確認|待核可|需要檢閱|需要批准|需要核准|需要你的檢閱|需要您的檢閱|待批准|待核准/i;
     const entryLabelsOf = (el) => [el.getAttribute('aria-label') || '', el.getAttribute('title') || '', getLbl(el)]
       .map((x) => (x + '').replace(/\s+/g, ' ').trim()).filter(Boolean);
-    const REVIEW_BAR_LABEL_RE = /^(?:a task|this task|task) needs (?:your )?review(?:\s*\(?\d+\)?)?$/i;
+    const REVIEW_LABEL_RE = /^(?:review|檢閱|检阅|審閱|审阅)(?:\s*\(?\d+\)?)?$/i;
+    const REVIEW_BAR_LABEL_RE = /^(?:(?:a task|this task|task) needs (?:your )?review|(?:這個|此|有一個)?任務需要(?:你的|您的)?(?:檢閱|審閱|批准|核准|核可))(?:\s*\(?\d+\)?)?$/i;
     const findReviewBar = () => {
       const btns = Array.from(document.querySelectorAll('button, [role="button"]'))
         .filter((b) => isEntryClickable(b)
-          && entryLabelsOf(b).some((l) => /^review(?:\s*\(?\d+\)?)?$/i.test(l)
+          && entryLabelsOf(b).some((l) => REVIEW_LABEL_RE.test(l)
             || REVIEW_BAR_LABEL_RE.test(l)));
       for (const btn of btns) {
         // The bar button itself can carry the whole label
@@ -1779,6 +1875,10 @@ enum AutoApproveScript {
         for (let depth = 0; depth < 6 && parent && parent !== document.body; depth++) {
           const txt = normText(parent.innerText || parent.textContent || '');
           if (txt.length > 600) break;
+          const rowReviews = Array.from(parent.querySelectorAll('button, [role="button"]'))
+            .filter((b) => isEntryClickable(b) && entryLabelsOf(b).some((l) =>
+              REVIEW_LABEL_RE.test(l) || REVIEW_BAR_LABEL_RE.test(l)));
+          if (rowReviews.length !== 1) break;
           // Context: the chat bar says a task needs review; a row
           // inside the Approvals panel / a sheet we opened may say
           // nothing of the sort (the panel title carries it, the
@@ -1831,8 +1931,17 @@ enum AutoApproveScript {
       for (const btn of affirmatives) {
         let parent = btn.parentElement;
         for (let depth = 0; depth < 8 && parent && parent !== document.body; depth++) {
-          const txt = (parent.innerText || parent.textContent || '').trim();
-          if (txt.length > 2500) break;
+          const txt = scopeText(parent);
+          const boundary = nearestBoundary(btn);
+          if (boundary && scopeLength(boundary) > 2500) {
+            const card = inspectLongCard(boundary);
+            if (card && card.btn === btn && !vetLongCard(card)) {
+              const fp = cardFingerprint(card.txt, card.controls);
+              if (!seen.has(fp)) { seen.add(fp); cards.push({ box: boundary, fp }); }
+            }
+            break;
+          }
+          if (scopeLength(parent) > 2500) break;
           const btns = Array.from(parent.querySelectorAll('button, [role="button"]'))
             .filter(isClickable);
           if (btns.length >= 2 && btns.length <= 8
@@ -1903,11 +2012,26 @@ enum AutoApproveScript {
     // including sensitive/dangerous confirmations and background-hidden WebViews.
     const hasPendingApproval = () => {
       if (findApprovalTarget()) return true;
+      // Read-only recognition uses the same long-card boundary test,
+      // including legitimate cards that Filtered intentionally leaves manual.
+      for (const btn of Array.from(document.querySelectorAll('button, [role="button"]')).filter(isNotHidden)) {
+        if (!APPROVE_BTN_RE.test(getLbl(btn)) && !PUBLISH_BTN_RE.test(getLbl(btn))
+            && !ARCHIVE_BTN_RE.test(getLbl(btn))) continue;
+        const boundary = nearestBoundary(btn);
+        if (boundary && scopeLength(boundary) > 2200) {
+          const card = inspectLongCard(boundary);
+          if (card && card.btn === btn) return true;
+        }
+      }
       const scopes = Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog, [class*="permission" i], [class*="approval" i], [class*="confirm" i], [data-testid*="approval" i], [data-testid*="permission" i]'));
       for (const box of scopes) {
         if (!isNotHidden(box)) continue;
         const txt = (box.innerText || box.textContent || '').trim();
-        if (!txt || txt.length > 3000 || !PROMPT_RE.test(txt)) continue;
+        if (!txt || scopeLength(box) > 3000 || !PROMPT_RE.test(txt)) continue;
+        if (scopeLength(box) > 2500) {
+          if (inspectLongCard(box)) return true;
+          continue;
+        }
         const btns = Array.from(box.querySelectorAll('button, [role="button"]')).filter((b) => !b.disabled && isNotHidden(b));
         // A waiting publish card counts as pending too (same publish-
         // context guard as clicking, so a composer Post/Cancel pair in
@@ -1935,7 +2059,9 @@ enum AutoApproveScript {
               const promptOk = ARCHIVE_BTN_RE.test(abLbl) ? ARCHIVE_PROMPT_RE.test(ctxTxt) : PROMPT_RE.test(ctxTxt);
               const ctxOk = PUBLISH_BTN_RE.test(abLbl) ? hasPublishContext(ctxTxt, siblingBtns)
                 : ARCHIVE_BTN_RE.test(abLbl) ? hasArchiveContext(ctxTxt, siblingBtns) : true;
-              if (ctxTxt.length > 0 && ctxTxt.length <= 2200 && promptOk && ctxOk) {
+              const boundary = nearestBoundary(ab);
+              if (ctxTxt.length > 0 && scopeLength(parent) <= 2200
+                  && (!boundary || scopeLength(boundary) <= 2200) && promptOk && ctxOk) {
                 return true;
               }
             }
@@ -1994,7 +2120,7 @@ enum AutoApproveScript {
         .filter((b) => isEntryClickable(b));
       return cands.find((b) => {
         const lbl = getLbl(b);
-        if (/^review(?:\s*\(?\d+\)?)?$/i.test(lbl)) return false;
+        if (REVIEW_LABEL_RE.test(lbl)) return false;
         if (SINGLE_APPROVE_BTN_RE.test(lbl) || PUBLISH_BTN_RE.test(lbl) || ARCHIVE_BTN_RE.test(lbl) || REJECT_BTN_RE.test(lbl)) return false;
         const labels = [lbl, b.getAttribute('aria-label') || '', b.getAttribute('title') || '']
           .map((x) => x.replace(/\s+/g, ' ').trim()).filter(Boolean);
@@ -2164,29 +2290,48 @@ enum AutoApproveScript {
       location.reload();
       return true;
     };
-    window.__museFindAuthPrompt = findApprovalTarget;
+    window.__museFindAuthPrompt = () => findApprovalTarget();
     window.__museHasPendingApproval = hasPendingApproval;
     if (!Array.isArray(window.__museAutoApproveLog)) window.__museAutoApproveLog = [];
     window.__museAutoApproveDrainLog = () => window.__museAutoApproveLog.splice(0, window.__museAutoApproveLog.length);
-    window.__museScanAutoApprove = () => {
-      if (window.__museAutoApprove !== true) return false;
-      const now = Date.now();
-      if (window.__museAutoApproveHidden !== true) hiddenSince = 0;
-      const full = window.__museAutoApproveFull === true;
-      // A mode flip re-decides manual cards (Filtered -> Full must
-      // open the sheet again; the card may now be clickable).
-      if (lastSeenFull !== null && lastSeenFull !== full) {
+    const syncMode = () => {
+      const mode = window.__museAutoApprove !== true ? 'off'
+        : window.__museAutoApproveFull === true ? 'full' : 'filtered';
+      // Re-enable and either mode flip must recover from stale opener
+      // state, including a previously dead panel. Keep rate/click
+      // cooldowns: changing mode must not bypass them.
+      if (lastSeenMode !== null && lastSeenMode !== mode) {
         suppressedReviewSig = null;
         suppressedPanelSig = null;
         suppressedFull = null;
         suppressedReviewUntil = 0;
         suppressedPanelUntil = 0;
+        panelMisses = 0;
+        panelDeadUntil = 0;
+        rootNoPanelSince = 0;
+        if (mode === 'off') weOpened = null;
       }
-      lastSeenFull = full;
-      const btn = findApprovalTarget();
+      lastSeenMode = mode;
+      return mode;
+    };
+    window.__museAutoApproveModeChanged = syncMode;
+    syncMode();
+    window.__museScanAutoApprove = () => {
+      const mode = syncMode();
+      if (mode === 'off') return false;
+      const now = Date.now();
+      if (window.__museAutoApproveHidden !== true) hiddenSince = 0;
+      const full = mode === 'full';
+      let btn = findApprovalTarget();
       if (btn) {
         const cd = Math.max(1500, Number(window.__museAutoApproveCooldownMs) || 4000);
-        if (now - (clickedAt.get(btn) || 0) < cd) return false;
+        const ready = (b) => now - (clickedAt.get(b) || 0) >= cd;
+        if (!ready(btn)) {
+          // A still-rendered, cooling-down first card must not starve
+          // independent later cards. Never click that first card early.
+          btn = findApprovalTarget(ready);
+          if (!btn) return false;
+        }
         while (clickTimes.length && now - clickTimes[0] > 60000) clickTimes.shift();
         if (clickTimes.length >= 12) return false;
         clickedAt.set(btn, now);
@@ -2324,7 +2469,7 @@ enum AutoApproveScript {
       try { maybeReturnToRoot(now); } catch (_) {}
       return false;
     };
-    setInterval(() => { try { if (window.__museAutoApprove === true) window.__museScanAutoApprove(); } catch (_) {} }, 1400);
+    setInterval(() => { try { window.__museScanAutoApprove(); } catch (_) {} }, 1400);
     // Upstream v1.9.3 engine: fast MutationObserver scan (debounced);
     // all fork vetting/cooldown/rate-cap rules still decide.
     if (typeof MutationObserver === 'function' && !window.__museAutoApproveObserver) {
