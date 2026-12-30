@@ -276,3 +276,68 @@ test('128k path scans late money and password terms in Filtered', async t => {
   const f = await fixture(t, card('late', 120000, {text: body(120000) + ' password $100'}));
   assert.equal(await f.scan(), false);
 });
+
+const copyControls = n => Array.from({length:n}, (_,i) => '<button id="copy'+i+'" aria-label="Copy code"></button>').join('');
+for (const count of [5, 25]) {
+  test('expanded isolated card with '+(count+2)+' controls approves only Allow', async t => {
+    const f = await fixture(t, card('expanded', 6500, {extra:copyControls(count)}));
+    assert.equal(await f.pending(), true);
+    assert.equal(await f.scan(), true);
+    assert.deepEqual(await f.clicks(), ['expanded-yes']);
+  });
+}
+test('expanded local disclosure and copy controls are not clicked', async t => {
+  const f = await fixture(t, card('expanded', 6500, {extra:copyControls(2)
+    + '<button aria-expanded="true" aria-controls="details"></button><div id="details">details</div>'}));
+  assert.equal(await f.scan(), true);
+  assert.deepEqual(await f.clicks(), ['expanded-yes']);
+});
+test('expanded long card with one unknown action is manual even in Full', async t => {
+  const f = await fixture(t, card('unknown', 6500, {extra:copyControls(4)+'<button>Unknown action</button>'}), true);
+  assert.equal(await f.scan(), false);
+  assert.deepEqual(await f.clicks(), []);
+});
+test('expanded long card with extra permanent-grant button stays manual', async t => {
+  const f = await fixture(t, card('perm', 6500, {extra:copyControls(4)+'<button>Always allow</button>'}), true);
+  assert.equal(await f.scan(), false);
+});
+test('contradictory copy/approval labels never count as an accessory', async t => {
+  const f = await fixture(t, card('perm', 6500, {extra:copyControls(4)+'<button aria-label="Always allow">Copy</button>'}), true);
+  assert.equal(await f.scan(), false);
+});
+test('icon-only disclosure must control a local, non-approval region', async t => {
+  const f = await fixture(t, card('scope', 6500, {extra:copyControls(2)+'<button aria-expanded="true" aria-controls="outside"></button>'})
+    + '<div id="outside">outside</div>', true);
+  assert.equal(await f.scan(), false);
+});
+test('expanded shared panel is never auto-approved as a single card', async t => {
+  const f = await fixture(t, '<div role="dialog">'+card('a', 3500,{attrs:'',extra:copyControls(5)})
+    +card('b',3500,{attrs:'',extra:copyControls(5)})+'</div>', true);
+  assert.equal(await f.scan(), false);
+});
+test('expanded independent cards in shared dialog can both be approved', async t => {
+  const f = await fixture(t, '<div role="dialog">'+card('a',3500,{extra:copyControls(5)})
+    +card('b',3500,{extra:copyControls(5)})+'</div>');
+  await f.page.evaluate(() => document.addEventListener('click', e => {
+    if (e.target.id.endsWith('-yes')) e.target.closest('section').remove();
+  }));
+  assert.equal(await f.scan(), true);
+  assert.equal(await f.scan(1400), true);
+  assert.deepEqual(await f.clicks(), ['a-yes','b-yes']);
+});
+test('collapsed DOM still blocks hidden danger when content is present', async t => {
+  const f = await fixture(t, card('collapsed', 6500, {extra:copyControls(5),
+    hidden:'<div style="display:none">password</div>'}));
+  assert.equal(await f.scan(), false);
+  assert.deepEqual(await f.clicks(), []);
+});
+test('expanded Filtered still checks all danger words and Full retains safeguards', async t => {
+  const f = await fixture(t, card('danger', 6500, {text:body(6500)+' payment',extra:copyControls(5)}));
+  assert.equal(await f.scan(), false);
+  await f.mode(true,true);
+  assert.equal(await f.scan(), true);
+});
+test('hard cap on expanded controls remains bounded', async t => {
+  const f = await fixture(t, card('over',6500,{extra:copyControls(63)}), true);
+  assert.equal(await f.scan(), false);
+});

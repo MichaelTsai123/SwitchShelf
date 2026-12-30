@@ -1718,6 +1718,40 @@ enum AutoApproveScript {
     // Shared structural test for all long-card paths (click, manual,
     // pending). A generic settings dialog or multi-card queue cannot
     // acquire manual suppression just because some text mentions approval.
+    // The number of controls in an expanded card includes copy/detail
+    // controls. Permit additional controls only when individually
+    // identifiable as non-decision accessories inside this same boundary.
+    // Unknown controls, extra approval/rejection options, and nested
+    // boundaries fail closed. Never click an accessory.
+    const LONG_MAX_CONTROLS = 64;
+    const COPY_ACCESSORY_RE = /^(?:copy|copy code|copy text|copy content|copy to clipboard|copy code to clipboard|copy text to clipboard|copied|copied!|複製|复制|複製程式碼|复制代码|複製代碼|複製文字|复制文本|複製內容|复制内容|複製到剪貼簿|複製至剪貼簿|复制到剪贴板|已複製|已复制)$/i;
+    const DETAILS_ACCESSORY_RE = /^(?:(?:show|hide|expand|collapse) (?:details|full details|code|content|all|full content)|show more|show less|顯示詳細資料|隱藏詳細資料|顯示詳細資訊|隱藏詳細資訊|展開詳細資料|收合詳細資料|显示详细信息|隐藏详细信息|展开详细信息|收起详细信息|顯示更多|顯示較少|顯示更少|查看更多|收起|展開|展开|收合)$/i;
+    const isWithin = (node, box) => {
+      for (let p = node; p; p = p.parentElement) if (p === box) return true;
+      return false;
+    };
+    const isLongAccessory = (btn, box) => {
+      if (nearestBoundary(btn) !== box) return false;
+      // A contradictory aria-label/title must never mask a decision.
+      const labels = [getLbl(btn), btn.getAttribute('aria-label'), btn.getAttribute('title')]
+        .map(x => (x || '').replace(/\s+/g, ' ').trim()).filter(Boolean);
+      if (labels.some(x => APPROVE_BTN_RE.test(x) || PUBLISH_BTN_RE.test(x)
+          || ARCHIVE_BTN_RE.test(x) || REJECT_BTN_RE.test(x))) return false;
+      if (labels.length && labels.every(x => COPY_ACCESSORY_RE.test(x)
+          || DETAILS_ACCESSORY_RE.test(x))) return true;
+      // Icon-only disclosure: require an explicit local controlled region,
+      // not just the presence of aria-expanded on an arbitrary button.
+      const expanded = btn.getAttribute('aria-expanded');
+      const targetId = btn.getAttribute('aria-controls') || '';
+      if (labels.length || !/^(?:true|false)$/.test(expanded || '') || !targetId
+          || /\s/.test(targetId)) return false;
+      const region = document.getElementById(targetId);
+      if (!region || region === box || !isWithin(region, box) || isWithin(btn, region)
+          || isLongBoundary(region)) return false;
+      return !Array.from(region.querySelectorAll('button, [role="button"]')).some(b =>
+        APPROVE_BTN_RE.test(getLbl(b)) || PUBLISH_BTN_RE.test(getLbl(b))
+        || ARCHIVE_BTN_RE.test(getLbl(b)) || REJECT_BTN_RE.test(getLbl(b)));
+    };
     const inspectLongCard = (box) => {
       if (!isLongBoundary(box) || !isNotHidden(box)) return null;
       const chars = scopeLength(box);
@@ -1726,12 +1760,16 @@ enum AutoApproveScript {
       const affirmatives = controls.filter((b) => APPROVE_BTN_RE.test(getLbl(b))
         || PUBLISH_BTN_RE.test(getLbl(b)) || ARCHIVE_BTN_RE.test(getLbl(b)));
       const negatives = controls.filter((b) => LONG_REJECT_RE.test(getLbl(b)));
-      if (controls.length < 2 || controls.length > 4 || affirmatives.length !== 1
+      if (controls.length < 2 || controls.length > LONG_MAX_CONTROLS || affirmatives.length !== 1
           || negatives.length !== 1 || nearestBoundary(affirmatives[0]) !== box
           || nearestBoundary(negatives[0]) !== box) {
         return null;
       }
       const btn = affirmatives[0];
+      // Preserve existing <=4-control cards. Expanded cards require a
+      // strict classification of every additional control.
+      if (controls.length > 4 && controls.some(b => b !== btn && b !== negatives[0]
+          && !isLongAccessory(b, box))) return null;
       const txt = scopeText(box);
       // Only the first independent content line can establish request
       // intent. A match buried in code, settings, or a button label
