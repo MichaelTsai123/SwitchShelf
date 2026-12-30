@@ -291,10 +291,17 @@
     // Keep the original short-card limits. Long text is supported only
     // in an identifiable, isolated approval card or dialog, not in a
     // whole chat, panel, queue, or an arbitrary ancestor of a button.
-    const LONG_MAX_TEXT = 30000;
+    const LONG_MAX_TEXT = 128000;
     const LONG_REJECT_RE = /^(?:deny|reject|decline|don['’]t allow|do not allow|拒绝|拒絕|不允许|不允許|不批准|不核可|不同意)$/i;
     const LONG_CARD_MARKER_RE = /^(?:(?:tool[-_])?(?:approval|permission)[-_](?:card|request|dialog)|tool[-_]approval|permission[-_]request)$/i;
     const LONG_REQUEST_RE = /^(?:allow\s+.{1,80}?\s+to\b|(?:your assistant|muse)\s+(?:wants to|would like to|needs approval to)\b|(?:approval|permission) (?:request|required|needed)\b|request(?:ing)? (?:your )?(?:approval|permission)\b|(?:do you want to|would you like to) allow\b|(?:是否|要)(?:允许|允許|批准|核可|授权|授權)|(?:允许|允許|核可)\s*muse|(?:需要|请求|請求|等待|待)(?:你的|您的)?(?:批准|核可|授权|授權|允许|允許|审批|審批|确认|確認)|(?:你的助手|你的助理|助手|助理|Muse)\s*想要)/i;
+    // Localized tool/account prompt, including a user-defined agent name.
+    // Only a complete question in an otherwise isolated card qualifies.
+    const LONG_LOCAL_REQUEST_RE = /^(?:允許|允许)[^\n。！？!?]{1,80}?在(?:[^\n。！？!?]{1,120}?(?:帳號|帳戶|账号|账户)\s*(?:執行|执行)(?:這項操作|这项操作|此操作)|[^\n。！？!?]{1,120}?(?:中|內|内)\s*(?:執行|执行)[^\n。！？!?]{0,100}(?:API\s*(?:程式碼|代码|代碼)|程式碼|代码|代碼))[？?]$/i;
+    const isLongRequestHead = (head) => {
+      const normalized = head.replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '').trim().slice(0, 240);
+      return LONG_REQUEST_RE.test(normalized) || LONG_LOCAL_REQUEST_RE.test(normalized);
+    };
     const scopeText = (box) => (box.innerText || box.textContent || '').trim();
     const allScopeText = (box) => (box.textContent || '').trim();
     const scopeLength = (box) => Math.max(scopeText(box).length, allScopeText(box).length);
@@ -346,7 +353,7 @@
       // intent. A match buried in code, settings, or a button label
       // is not evidence that the container is an approval card.
       const head = cardContext(txt, controls).split(/\n+/)[0] || '';
-      if (!LONG_REQUEST_RE.test(head.slice(0, 240))) {
+      if (!isLongRequestHead(head)) {
         return null;
       }
       return { btn, txt, allText: allScopeText(box), head: head.slice(0, 240), controls, chars,

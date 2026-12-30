@@ -63,7 +63,7 @@ async function fixture(t, markup, full = false, hidden = false) {
   };
 }
 test('iOS watcher is byte-identical to Android', () => assert.ok(ios.includes(source.trimEnd())));
-for (const n of [500, 2000, 2400, 2501, 5000, 15000, 28000]) {
+for (const n of [500, 2000, 2400, 2501, 5000, 15000, 28000, 32000, 71000, 120000]) {
   test('safe one-time card, ' + n + ' body characters', async t => {
     const f = await fixture(t, card('only', n));
     assert.equal(await f.pending(), true);
@@ -72,7 +72,7 @@ for (const n of [500, 2000, 2400, 2501, 5000, 15000, 28000]) {
   });
 }
 test('hard cap includes heading/buttons, and oversized card stays untouched in Full', async t => {
-  const f = await fixture(t, card('too-long', 32000), true);
+  const f = await fixture(t, card('too-long', 128000), true);
   assert.equal(await f.scan(), false);
   assert.deepEqual(await f.clicks(), []);
 });
@@ -208,7 +208,7 @@ test('quoted post token cannot make a long delete-bearing card safe', async t =>
   assert.equal(await f.scan(), false);
 });
 test('oversized recognized card is pending but never clicked', async t => {
-  const f = await fixture(t, card('over', 32000), true);
+  const f = await fixture(t, card('over', 128000), true);
   assert.equal(await f.pending(), true);
   assert.equal(await f.scan(), false);
 });
@@ -254,4 +254,25 @@ test('ambiguous long shared panel is not falsely suppressed as a manual card', a
   // An unresolved ambiguous panel gets the existing short retry, not
   // a five-minute manual suppression.
   assert.deepEqual(await f.clicks(), ['panel', 'close', 'panel']);
+});
+
+for (const title of [
+  '允許貓宮又奈⁨在你的 GitHub 帳號執行這項操作⁩？',
+  '允许自定义助手在你的 GitHub 账号执行此操作？',
+  '允許阿芙在Cloudflare中執行 Cloudflare API 程式碼？',
+  'Allow nekomata to perform this action on your GitHub account?'
+]) {
+  test('long localized request: ' + title, async t => {
+    const f = await fixture(t, card('localized', 71000, {title}), true);
+    assert.equal(await f.scan(), true);
+    assert.deepEqual(await f.clicks(), ['localized-yes']);
+  });
+}
+test('localized settings headline remains manual', async t => {
+  const f = await fixture(t, card('settings', 71000, {title: '允許某助手在設定中執行此操作？'}), true);
+  assert.equal(await f.scan(), false);
+});
+test('128k path scans late money and password terms in Filtered', async t => {
+  const f = await fixture(t, card('late', 120000, {text: body(120000) + ' password $100'}));
+  assert.equal(await f.scan(), false);
 });
