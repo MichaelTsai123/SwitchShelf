@@ -3889,21 +3889,43 @@ class MainActivity : Activity() {
             arrayOf("Filtered — danger cards stay manual",
                 "Full — allow everything")
         }
-        AlertDialog.Builder(this)
+        // The explanation goes in a height-capped scroll view, not
+        // setMessage(), and the choices are real buttons below it, not
+        // setItems(): message + items in one dialog lets some OEM skins
+        // (seen on HyperOS) squeeze the item list to zero height, leaving
+        // only Cancel and no way to turn auto-approve on.
+        val explanation = ui.label(
+            "Filtered: one-time tool “Allow” buttons for this account are clicked " +
+            "automatically, including publish/post/upload/schedule content. " +
+            "Payment/purchase, sending email or messages to people, cards whose main " +
+            "purpose is deleting, password/credential/security changes, “Always allow”, " +
+            "and anything ambiguous stay manual.\n\n" +
+            "Full: EVERY standard one-time “Allow”/“Approve” card is clicked " +
+            "automatically, whatever the task — including payment, deleting and " +
+            "password cards. Only “Always allow” (permanent permission) is never " +
+            "clicked. Full is dangerous: only choose it for an account where that is " +
+            "really what you want. Detection is text-based and cannot be perfect " +
+            "in either mode.", 15f).apply {
+            setPadding(ui.dp(24), ui.dp(8), ui.dp(24), ui.dp(8))
+        }
+        val explanationScroll = object : ScrollView(this) {
+            override fun onMeasure(widthSpec: Int, heightSpec: Int) {
+                super.onMeasure(widthSpec, View.MeasureSpec.makeMeasureSpec(
+                    ui.dp(240), View.MeasureSpec.AT_MOST))
+            }
+        }.apply { addView(explanation) }
+        val box = ui.column(explanationScroll)
+        box.setPadding(0, 0, 0, ui.dp(8))
+        val dialog = AlertDialog.Builder(this)
             .setTitle(L10n.tr("Auto-approve for ${acc.name}?"))
-            .setMessage(L10n.tr(
-                "Filtered: one-time tool “Allow” buttons for this account are clicked " +
-                "automatically, including publish/post/upload/schedule content. " +
-                "Payment/purchase, sending email or messages to people, cards whose main " +
-                "purpose is deleting, password/credential/security changes, “Always allow”, " +
-                "and anything ambiguous stay manual.\n\n" +
-                "Full: EVERY standard one-time “Allow”/“Approve” card is clicked " +
-                "automatically, whatever the task — including payment, deleting and " +
-                "password cards. Only “Always allow” (permanent permission) is never " +
-                "clicked. Full is dangerous: only choose it for an account where that is " +
-                "really what you want. Detection is text-based and cannot be perfect " +
-                "in either mode."))
-            .setItems(items.map { L10n.tr(it) }.toTypedArray()) { _, which ->
+            .setView(box)
+            .setNegativeButton(L10n.tr("Cancel"), null)
+            .create()
+        items.forEachIndexed { which, label ->
+            // Filtered is the recommended choice (primary); Full is
+            // styled as dangerous so it does not look like the default.
+            val choice = ui.button(label,
+                primary = which == 0, dangerBtn = which == 1) {
                 when {
                     acc.autoApprove && which == 2 -> {
                         acc.autoApprove = false
@@ -3921,10 +3943,13 @@ class MainActivity : Activity() {
                     }
                 }
                 refreshAutoApproveWatch()
+                dialog.dismiss()
                 show(returnTo)
             }
-            .setNegativeButton(L10n.tr("Cancel"), null)
-            .show()
+            choice.layoutParams = ui.lp(top = 10, start = 24, end = 24)
+            box.addView(choice)
+        }
+        dialog.show()
     }
 
     private fun moveAccount(index: Int, delta: Int) {
