@@ -276,3 +276,26 @@ test('128k path scans late money and password terms in Filtered', async t => {
   const f = await fixture(t, card('late', 120000, {text: body(120000) + ' password $100'}));
   assert.equal(await f.scan(), false);
 });
+
+test('diagnostic contains cap reason and counts, deduped, no card text', async t => {
+  const f = await fixture(t, card('too-long', 130000, {title: 'Allow SecretTitle to read a file?'}), true);
+  await f.page.evaluate(() => { window.__museAutoApproveDiagnostics = true; });
+  assert.equal(await f.scan(), false);
+  assert.equal(await f.scan(1500), false);
+  const log = await f.page.evaluate(() => window.__museAutoApproveDrainLog());
+  assert.equal(log.length, 1);
+  assert.match(log[0].label, /^Skip cap c=\d+ b=2 F$/);
+  assert.ok(!JSON.stringify(log).includes('SecretTitle'));
+});
+test('diagnostic differentiates missing long request title from over-limit', async t => {
+  const f = await fixture(t, card('title', 5000, {title: 'Unrecognized headline'}), true);
+  await f.page.evaluate(() => { window.__museAutoApproveDiagnostics = true; });
+  assert.equal(await f.scan(), false);
+  const log = await f.page.evaluate(() => window.__museAutoApproveDrainLog());
+  assert.match(log[0].label, /^Skip title c=\d+ b=2 F$/);
+});
+test('diagnostics disabled by default', async t => {
+  const f = await fixture(t, card('too-long', 130000), true);
+  assert.equal(await f.scan(), false);
+  assert.deepEqual(await f.page.evaluate(() => window.__museAutoApproveDrainLog()), []);
+});

@@ -909,6 +909,8 @@ data class AutoApproveLogEntry(
 // ---- Store ----
 
 class AppStore(context: Context) {
+    // Activity and foreground service share the same process and audit file.
+    private companion object { val approvalLogLock = Any() }
     private val dir: File = context.filesDir
     val accounts = mutableListOf<MuseAccount>()
     val groups = mutableListOf<GroupChatGroup>()
@@ -1000,9 +1002,21 @@ class AppStore(context: Context) {
         }
     }
 
-    /** Appends drained page-side clicks to the audit log. */
-    fun appendAutoApproveLog(entries: List<AutoApproveLogEntry>) {
-        if (entries.isEmpty()) return
+    /** Refresh the shared local audit log before displaying or appending. */
+    fun refreshAutoApproveLog() = synchronized(approvalLogLock) {
+        readJson("auto-approve-log.json")?.optJSONArray("entries")?.let { arr ->
+            autoApproveLog.clear()
+            for (i in 0 until arr.length()) arr.optJSONObject(i)?.let {
+                autoApproveLog.add(AutoApproveLogEntry.fromJson(it))
+            }
+        }
+        Unit
+    }
+
+    /** Appends drained page-side clicks and test diagnostics to the audit log. */
+    fun appendAutoApproveLog(entries: List<AutoApproveLogEntry>) = synchronized(approvalLogLock) {
+        if (entries.isEmpty()) return@synchronized
+        refreshAutoApproveLog()
         autoApproveLog.addAll(entries)
         while (autoApproveLog.size > 100) autoApproveLog.removeAt(0)
         writeJson("auto-approve-log.json", JSONObject().also { o ->

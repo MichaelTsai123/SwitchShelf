@@ -76,6 +76,7 @@ class Scripts(private val context: Context) {
         .replace("__MUSE_AUTO_APPROVE_INITIAL__", if (enabled) "true" else "false")
         .replace("__MUSE_AUTO_APPROVE_FULL__",
             if (enabled && full) "true" else "false")
+        .let { "window.__museAutoApproveDiagnostics = true;\n" + it }
     /** Floating quote-reply pill (upstream cd98a53, touch-adapted);
      *  identical script to iOS QuoteReplyScript. */
     val quoteReply: String = asset("quote-reply.js")
