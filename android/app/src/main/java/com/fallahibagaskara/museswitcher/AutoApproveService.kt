@@ -305,7 +305,7 @@ class AutoApproveService : Service() {
                         accountId = accountId,
                         accountName = account.name,
                         at = item.optLong("at", System.currentTimeMillis()),
-                        label = item.optString("label", "Allow").take(32)
+                        label = normalizedApprovalLogLabel(item.optString("label", "Allow"))
                     ))
                 }
                 if (entries.isNotEmpty()) store.appendAutoApproveLog(entries)

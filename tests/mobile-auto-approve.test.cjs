@@ -341,3 +341,51 @@ test('hard cap on expanded controls remains bounded', async t => {
   const f = await fixture(t, card('over',6500,{extra:copyControls(63)}), true);
   assert.equal(await f.scan(), false);
 });
+
+test('diagnostic contains cap reason and counts, deduped, no card text', async t => {
+  const f = await fixture(t, card('too-long', 130000, {title: 'Allow SecretTitle to read a file?'}), true);
+  await f.page.evaluate(() => { window.__museAutoApproveDiagnostics = true; });
+  assert.equal(await f.scan(), false);
+  assert.equal(await f.scan(1500), false);
+  const log = await f.page.evaluate(() => window.__museAutoApproveDrainLog());
+  assert.equal(log.length, 1);
+  assert.match(log[0].label, /^Skip cap c=\d+ b=2 F$/);
+  assert.ok(!JSON.stringify(log).includes('SecretTitle'));
+});
+test('diagnostic differentiates missing long request title from over-limit', async t => {
+  const f = await fixture(t, card('title', 5000, {title: 'Unrecognized headline'}), true);
+  await f.page.evaluate(() => { window.__museAutoApproveDiagnostics = true; });
+  assert.equal(await f.scan(), false);
+  const log = await f.page.evaluate(() => window.__museAutoApproveDrainLog());
+  assert.match(log[0].label, /^Skip title c=\d+ b=2 F$/);
+});
+test('diagnostics disabled by default', async t => {
+  const f = await fixture(t, card('too-long', 130000), true);
+  assert.equal(await f.scan(), false);
+  assert.deepEqual(await f.page.evaluate(() => window.__museAutoApproveDrainLog()), []);
+});
+
+test('diagnostic differentiates unknown accessory and multiple decision pairs', async t => {
+  const f = await fixture(t, card('unknown', 6500, {extra:copyControls(4)+'<button>Unknown</button>'}), true);
+  await f.page.evaluate(() => { window.__museAutoApproveDiagnostics = true; });
+  assert.equal(await f.scan(), false);
+  const log = await f.page.evaluate(() => window.__museAutoApproveDrainLog());
+  assert.match(log[0].label, /^Skip aux c=\d+ b=7 u=1 F$/);
+  const g = await fixture(t, '<div role="dialog">'+card('a',3500,{attrs:''})+card('b',3500,{attrs:''})+'</div>', true);
+  await g.page.evaluate(() => { window.__museAutoApproveDiagnostics = true; });
+  assert.equal(await g.scan(), false);
+  assert.match((await g.page.evaluate(() => window.__museAutoApproveDrainLog()))[0].label,/^Skip pair c=\d+ b=4 a=2 r=2 F$/);
+});
+test('diagnostics deduplicate alternating candidates within a minute', async t => {
+  const f = await fixture(t, card('unknown', 6500, {extra:copyControls(4)+'<button>Unknown</button>'}), true);
+  await f.page.evaluate(() => { window.__museAutoApproveDiagnostics = true; });
+  assert.equal(await f.scan(), false);
+  const one=await f.page.evaluate(() => window.__museAutoApproveDrainLog());
+  assert.equal(one.length,1);
+  await f.page.evaluate(() => { window.__museAutoApproveFull=false; });
+  assert.equal(await f.scan(1500),false);
+  await f.page.evaluate(() => { window.__museAutoApproveFull=true; });
+  assert.equal(await f.scan(1500),false);
+  const log=await f.page.evaluate(() => window.__museAutoApproveDrainLog());
+  assert.equal(log.length,1);
+});

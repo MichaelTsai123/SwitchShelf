@@ -1752,30 +1752,77 @@ enum AutoApproveScript {
         APPROVE_BTN_RE.test(getLbl(b)) || PUBLISH_BTN_RE.test(getLbl(b))
         || ARCHIVE_BTN_RE.test(getLbl(b)) || REJECT_BTN_RE.test(getLbl(b)));
     };
+    // Optional Android test diagnostics: only fixed reason codes and counts.
+    let collectingSkips = false, skipCandidate = null;
+    const lastSkipByLabel = new Map();
+    const noteSkip = (reason, chars, buttons, priority, detail = '') => {
+      if (!collectingSkips || window.__museAutoApproveDiagnostics !== true) return;
+      if (!skipCandidate || priority > skipCandidate.priority
+          || (priority === skipCandidate.priority && chars < skipCandidate.chars)) {
+        skipCandidate = {reason, chars, buttons, priority, detail};
+      }
+    };
+    const emitSkip = (candidate, full, now) => {
+      if (window.__museAutoApproveDiagnostics !== true || !candidate) return;
+      const label = 'Skip ' + candidate.reason + ' c=' + Math.min(9999999, candidate.chars)
+        + ' b=' + Math.min(99, candidate.buttons) + (candidate.detail || '') + (full ? ' F' : ' f');
+      // Bound the dedup table, and suppress even interleaved repeats.
+      const previous = lastSkipByLabel.get(label);
+      if (previous !== undefined && now - previous < 60000) return;
+      for (const [key, at] of lastSkipByLabel) if (now - at >= 60000) lastSkipByLabel.delete(key);
+      if (lastSkipByLabel.size >= 100) lastSkipByLabel.delete(lastSkipByLabel.keys().next().value);
+      lastSkipByLabel.set(label, now);
+      window.__museAutoApproveLog.push({at: now, label});
+      if (window.__museAutoApproveLog.length > 100) window.__museAutoApproveLog.shift();
+    };
     const inspectLongCard = (box) => {
-      if (!isLongBoundary(box) || !isNotHidden(box)) return null;
+      if (!isNotHidden(box)) return null;
+      if (!isLongBoundary(box)) {
+        if (collectingSkips && window.__museAutoApproveDiagnostics === true) {
+          const controls = Array.from(box.querySelectorAll('button, [role="button"]')).filter(isNotHidden);
+          if (controls.some(b => SINGLE_APPROVE_BTN_RE.test(getLbl(b)))
+              && controls.some(b => LONG_REJECT_RE.test(getLbl(b)))) {
+            noteSkip('scope', scopeLength(box), controls.length, 1);
+          }
+        }
+        return null;
+      }
       const chars = scopeLength(box);
       // Disabled visible controls still count towards ambiguity.
       const controls = Array.from(box.querySelectorAll('button, [role="button"]')).filter(isNotHidden);
       const affirmatives = controls.filter((b) => APPROVE_BTN_RE.test(getLbl(b))
         || PUBLISH_BTN_RE.test(getLbl(b)) || ARCHIVE_BTN_RE.test(getLbl(b)));
       const negatives = controls.filter((b) => LONG_REJECT_RE.test(getLbl(b)));
-      if (controls.length < 2 || controls.length > LONG_MAX_CONTROLS || affirmatives.length !== 1
-          || negatives.length !== 1 || nearestBoundary(affirmatives[0]) !== box
-          || nearestBoundary(negatives[0]) !== box) {
+      if (controls.length < 2 || controls.length > LONG_MAX_CONTROLS) {
+        if (affirmatives.length && negatives.length) noteSkip('count', chars, controls.length, 2);
+        return null;
+      }
+      if (affirmatives.length !== 1 || negatives.length !== 1) {
+        if (affirmatives.length && negatives.length) noteSkip('pair', chars, controls.length, 2,
+          ' a=' + Math.min(99, affirmatives.length) + ' r=' + Math.min(99, negatives.length));
+        return null;
+      }
+      if (nearestBoundary(affirmatives[0]) !== box || nearestBoundary(negatives[0]) !== box) {
+        noteSkip('boundary', chars, controls.length, 2);
         return null;
       }
       const btn = affirmatives[0];
       // Preserve existing <=4-control cards. Expanded cards require a
       // strict classification of every additional control.
-      if (controls.length > 4 && controls.some(b => b !== btn && b !== negatives[0]
-          && !isLongAccessory(b, box))) return null;
+      if (controls.length > 4) {
+        const unknown = controls.filter(b => b !== btn && b !== negatives[0] && !isLongAccessory(b, box));
+        if (unknown.length) {
+          noteSkip('aux', chars, controls.length, 3, ' u=' + unknown.length);
+          return null;
+        }
+      }
       const txt = scopeText(box);
       // Only the first independent content line can establish request
       // intent. A match buried in code, settings, or a button label
       // is not evidence that the container is an approval card.
       const head = cardContext(txt, controls).split(/\n+/)[0] || '';
       if (!isLongRequestHead(head)) {
+        noteSkip('title', chars, controls.length, 3);
         return null;
       }
       return { btn, txt, allText: allScopeText(box), head: head.slice(0, 240), controls, chars,
@@ -1784,12 +1831,13 @@ enum AutoApproveScript {
     const vetLongCard = (card) => {
       if (!card) return null;
       const { btn, txt, allText, head, chars, reject } = card;
-      if (chars > LONG_MAX_TEXT) return null;
+      if (chars > LONG_MAX_TEXT) { noteSkip('cap', chars, card.controls.length, 4); return null; }
       // The extended path is for exact one-time Allow/Approve only.
       // Permanent grants, publish/archive action labels, other
       // affirmative labels, forms and disabled controls remain manual.
       if (!SINGLE_APPROVE_BTN_RE.test(getLbl(btn)) || !isClickable(btn)
           || !isClickable(reject) || nearestBoundary(btn).querySelector('input, textarea, select, [contenteditable="true"]')) {
+        noteSkip('guard', chars, card.controls.length, 4);
         return null;
       }
       const kind = ARCHIVE_CONTEXT_RE.test(txt) && /\ballow\s+.{0,40}?\bto\s+archive\b/i.test(txt) ? 'archive' : 'single';
@@ -1802,6 +1850,7 @@ enum AutoApproveScript {
       const buriedDelete = window.__museAutoApproveFull !== true && kind !== 'archive'
         && (DELETE_RE.test(txt) || DELETE_RE.test(allText) || DELETE_RE.test(separated)) && !PUBLISH_RE.test(head);
       if (isDanger(txt, kind) || isDanger(allText, kind) || isDanger(separated, kind) || buriedDelete) {
+        noteSkip('danger', chars, card.controls.length, 4);
         return null;
       }
       return btn;
@@ -2367,7 +2416,10 @@ enum AutoApproveScript {
       const now = Date.now();
       if (window.__museAutoApproveHidden !== true) hiddenSince = 0;
       const full = mode === 'full';
-      let btn = findApprovalTarget();
+      skipCandidate = null;
+      collectingSkips = true;
+      let btn;
+      try { btn = findApprovalTarget(); } finally { collectingSkips = false; }
       if (btn) {
         const cd = Math.max(1500, Number(window.__museAutoApproveCooldownMs) || 4000);
         const ready = (b) => now - (clickedAt.get(b) || 0) >= cd;
@@ -2375,10 +2427,10 @@ enum AutoApproveScript {
           // A still-rendered, cooling-down first card must not starve
           // independent later cards. Never click that first card early.
           btn = findApprovalTarget(ready);
-          if (!btn) return false;
+          if (!btn) { emitSkip({reason:'cooldown', chars:0, buttons:0}, full, now); return false; }
         }
         while (clickTimes.length && now - clickTimes[0] > 60000) clickTimes.shift();
-        if (clickTimes.length >= 12) return false;
+        if (clickTimes.length >= 12) { emitSkip({reason:'rate', chars:0, buttons:0}, full, now); return false; }
         clickedAt.set(btn, now);
         clickTimes.push(now);
         const viaReview = !!(weOpened && weOpened.kind === 'review'
@@ -2396,6 +2448,7 @@ enum AutoApproveScript {
         if (window.__museAutoApproveLog.length > 100) window.__museAutoApproveLog.splice(0, window.__museAutoApproveLog.length - 100);
         return true;
       }
+      emitSkip(skipCandidate, full, now);
       // No vetted card. A manual card inside a sheet/panel decides
       // what happens next: fingerprint it, close a sheet WE opened
       // back up (visible page included — do not leave the user
@@ -2489,6 +2542,7 @@ enum AutoApproveScript {
             // a row and the panel route is dead for 10 minutes —
             // maybeOpenLastChat then falls back to the last chat
             // instead of reopening this panel forever.
+            if (!skipCandidate) emitSkip({reason:'panel', chars:0, buttons:0}, full, now);
             panelMisses += 1;
             if (panelMisses >= 2) {
               panelDeadUntil = now + 600000;

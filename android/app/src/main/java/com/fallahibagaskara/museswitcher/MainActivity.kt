@@ -2264,6 +2264,7 @@ class MainActivity : Activity() {
                 aaInner.addView(ui.spacer(4))
             }
         }
+        store.refreshAutoApproveLog()
         if (store.autoApproveLog.isEmpty()) {
             aaInner.addView(ui.spacer(8))
             aaInner.addView(ui.mutedLabel("No auto-approvals logged yet.", 13f))
@@ -2272,8 +2273,8 @@ class MainActivity : Activity() {
             for (entry in store.autoApproveLog.takeLast(10).reversed()) {
                 aaInner.addView(ui.spacer(8))
                 aaInner.addView(ui.label(
-                    "🛡 ${entry.accountName} · “${entry.label}” · ${fmt.format(Date(entry.at))}",
-                    13f, ui.text, translate = false))
+                    "${if (entry.label.startsWith("Skip ")) "⚠" else "🛡"} ${entry.accountName} · “${entry.label}” · ${fmt.format(Date(entry.at))}",
+                    13f, if (entry.label.startsWith("Skip ")) ui.warn else ui.text, translate = false))
             }
         }
         col.addView(ui.cardView(aaInner))
