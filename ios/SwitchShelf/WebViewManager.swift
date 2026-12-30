@@ -1700,7 +1700,17 @@ enum AutoApproveScript {
       }
       return parts.join(' ');
     };
+    // Muse marks each single approval independently of its service,
+    // presentation mode, language or surrounding Review/Approvals UI.
+    // Require the observed semantic markers together; role=group alone
+    // (or a partial marker) is not a trustworthy card boundary.
+    const MUSE_SINGLE_APPROVAL_SELECTOR = '[data-hatch-single-approval]';
+    const isMuseSingleApproval = (box) => box.getAttribute('role') === 'group'
+      && box.getAttribute('data-hatch-single-approval') !== null
+      && box.getAttribute('data-hatch-approval-surface') !== null
+      && box.getAttribute('data-maa-approval-id') !== null;
     const isLongBoundary = (box) => {
+      if (isMuseSingleApproval(box)) return true;
       const role = box.getAttribute('role') || '';
       if (role === 'dialog' || role === 'alertdialog' || box.tagName === 'DIALOG'
           || box.getAttribute('aria-modal') === 'true') return true;
@@ -1876,7 +1886,8 @@ enum AutoApproveScript {
       if (singles.length + publishes.length + archives.length !== 1) return null;
       const target = singles[0] || publishes[0] || archives[0];
       const boundary = nearestBoundary(target);
-      if (boundary && scopeLength(boundary) > maxText) return null;
+      if (boundary && (scopeLength(boundary) > maxText
+          || (isMuseSingleApproval(boundary) && boundary !== box))) return null;
       // An Allow/Approve card whose request is archiving gets the same
       // Filtered danger rules as an Archive-labelled card, so the
       // label form is never stricter/looser than the Allow form.
@@ -1908,7 +1919,9 @@ enum AutoApproveScript {
       const host = (location.hostname || '').toLowerCase();
       if (location.protocol !== 'https:' || window !== window.top) return null;
       if (host !== 'muse.ai' && !host.endsWith('.muse.ai')) return null;
-      const scopes = Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog, [class*="permission" i], [class*="approval" i], [data-testid*="approval" i], [data-testid*="permission" i]'));
+      const marked = Array.from(document.querySelectorAll(MUSE_SINGLE_APPROVAL_SELECTOR))
+        .filter(isMuseSingleApproval);
+      const scopes = [...new Set(marked.concat(Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog, [class*="permission" i], [class*="approval" i], [data-testid*="approval" i], [data-testid*="permission" i]'))))];
       for (const box of scopes) {
         const r = box.getBoundingClientRect();
         if (hasLayout() && (r.width < 120 || r.height < 40)) continue;

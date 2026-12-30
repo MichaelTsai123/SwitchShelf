@@ -389,3 +389,67 @@ test('diagnostics deduplicate alternating candidates within a minute', async t =
   const log=await f.page.evaluate(() => window.__museAutoApproveDrainLog());
   assert.equal(log.length,1);
 });
+
+
+// Scrubbed structure observed in the actual Muse desktop UI: surrounding
+// navigation contains an approval-like label, but is outside the single
+// approval group. No live content, identifiers, classes or service names.
+const hatchAttrs = 'role="group" data-testid="synthetic-card" data-hatch-single-approval="" data-hatch-approval-surface="" data-maa-approval-id="synthetic" aria-label="Approval"';
+const hatchCard = (id, n, opts = {}) => {
+  const {title = 'Allow an agent to perform this action?', text = body(n),
+    extra = '', attrs = hatchAttrs, yes = 'Allow', no = 'Deny'} = opts;
+  return `<div ${attrs}><div><div><div>${title}</div>
+  <div role="button" aria-expanded="true" aria-controls="${id}-details">Request details</div>
+  <div id="${id}-details">${text}</div>
+  <div><div><div><div><button id="${id}-yes">${yes}</button></div></div>
+  <button id="${id}-no">${no}</button>${extra}</div></div></div></div></div>`;
+};
+for (const [language, title, yes, no] of [
+  ['en', 'Allow an agent to perform this action?', 'Allow', 'Deny'],
+  ['zh-Hant', '允許測試助手在你的某服務帳號執行這項操作？', '允許', '拒絕'],
+  ['zh-Hans', '允许测试助手在你的某服务账号执行此操作？', '允许', '拒绝']
+]) {
+  for (const n of [5000, 32000]) {
+    test('marked single card isolates surrounding navigation: '+language+' '+n, async t => {
+      const f = await fixture(t,'<div role="dialog"><button id="nav">核可工具</button>'+hatchCard('surface',n,{title,yes,no})+'</div>');
+      assert.equal(await f.pending(),true);
+      assert.equal(await f.scan(),true);
+      assert.deepEqual(await f.clicks(),['surface-yes']);
+    });
+  }
+}
+test('marked card remains distinct when a second card is waiting', async t => {
+  const f = await fixture(t,'<div role="dialog"><button id="nav">核可工具</button>'
+    +hatchCard('a',5000)+hatchCard('b',7000)+'</div>');
+  assert.equal(await f.scan(),true);
+  assert.equal(await f.scan(1400),true);
+  assert.deepEqual(await f.clicks(),['a-yes','b-yes']);
+});
+test('marked Filtered card checks full text after the title and leaves safe sibling', async t => {
+  const f = await fixture(t,'<div role="dialog">'+hatchCard('risk',5000,{text:body(5000)+' password'})
+    +hatchCard('safe',7000)+'</div>');
+  assert.equal(await f.pending(),true);
+  assert.equal(await f.scan(),true);
+  assert.deepEqual(await f.clicks(),['safe-yes']);
+});
+for (const [label, opts] of [
+  ['ordinary group', {attrs:'role="group"'}],
+  ['incomplete markers', {attrs:'role="group" data-hatch-single-approval=""'}],
+  ['unrelated title', {title:'Approval settings'}],
+  ['permanent grant', {yes:'Always allow'}],
+  ['ambiguous affirmative', {extra:'<button>Approve</button>'}],
+  ['form', {extra:'<input type="text">'}],
+  ['negative missing', {no:'Cancel'}],
+  ['too long', {text:body(128001)}],
+]) {
+  test('marked card fails closed in Full: '+label, async t => {
+    const f = await fixture(t,hatchCard('invalid',5000,opts),true);
+    assert.equal(await f.scan(),false);
+    assert.deepEqual(await f.clicks(),[]);
+  });
+}
+test('marked short card cannot approve using an incomplete sub-scope', async t => {
+  const f = await fixture(t,hatchCard('short',500,{text:'password '+body(500)}));
+  assert.equal(await f.scan(),false);
+  assert.deepEqual(await f.clicks(),[]);
+});
