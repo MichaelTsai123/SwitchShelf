@@ -316,6 +316,97 @@
       }
       return parts.join(' ');
     };
+    // Muse's own approval-card and primary-action markers are shared
+    // by different connected services. Unlike a panel/container guess,
+    // they identify the card before we inspect its buttons. Inspired by
+    // tonbiattack/muse-auto-approve-android (MIT), muse_approval.js.
+    // No React internals, private API or injected data-maa-* attributes.
+    const MUSE_CARD_SELECTOR = '[data-testid="hatch-inline-approval-card"], [data-hatch-single-approval]';
+    const PRIMARY_ACTION = 'data-hatch-approval-primary-action';
+    const isNativeCard = box => box.getAttribute('data-testid') === 'hatch-inline-approval-card'
+      || (box.getAttribute('data-hatch-single-approval') !== null
+        && box.getAttribute('data-hatch-approval-surface') !== null && box.getAttribute('role') === 'group');
+    const nativeCardOf = el => {
+      for (let p = el; p && p !== document.body; p = p.parentElement) {
+        if (isNativeCard(p)) return p;
+      }
+      return null;
+    };
+    const nativeCards = () => Array.from(document.querySelectorAll(MUSE_CARD_SELECTOR)).filter(isNativeCard);
+    const overlapsNativeCard = box => !!nativeCardOf(box)
+      || Array.from(box.querySelectorAll(MUSE_CARD_SELECTOR)).some(isNativeCard);
+    const visibleInTree = el => {
+      for (let p = el; p; p = p.parentElement) {
+        if (!isNotHidden(p) || p.getAttribute('hidden') !== null || p.getAttribute('aria-hidden') === 'true'
+            || p.getAttribute('inert') !== null) return false;
+        if (p.getAttribute('data-hatch-background-approval-surface') === 'true') return false;
+      }
+      return true;
+    };
+    const buttonLabels = b => [getLbl(b), b.getAttribute('aria-label'), b.getAttribute('title')]
+      .map(t => (t || '').replace(/\s+/g, ' ').trim()).filter(Boolean);
+    const isNativeDecisionLabel = t => APPROVE_BTN_RE.test(t) || SINGLE_APPROVE_BTN_RE.test(t)
+      || PUBLISH_BTN_RE.test(t) || ARCHIVE_BTN_RE.test(t);
+    // Count decisions, not the number of copy/disclosure controls or
+    // history rows. A second decision or conflicting accessible label
+    // remains ambiguous even when it is disabled. No generic primary
+    // marker is sufficient to authorize a button without an exact label.
+    const inspectNativeCard = box => {
+      if (!visibleInTree(box) || Array.from(box.querySelectorAll(MUSE_CARD_SELECTOR)).some(isNativeCard)) return null;
+      // Nested marker wrappers are only interchangeable if the inner
+      // group contains all outer text and fields. An unverified batch
+      // container with shared instructions is not an independent card.
+      for (let parent = nativeCardOf(box.parentElement); parent; parent = nativeCardOf(parent.parentElement)) {
+        if (scopeText(parent) !== scopeText(box) || allScopeText(parent) !== allScopeText(box)
+            || parent.querySelector('input, textarea, select, [contenteditable="true"]')
+            || Array.from(parent.querySelectorAll(MUSE_CARD_SELECTOR)).filter(isNativeCard).length !== 1) return null;
+      }
+      const controls = Array.from(box.querySelectorAll('button, [role="button"]')).filter(visibleInTree);
+      const yes = controls.filter(b => buttonLabels(b).some(isNativeDecisionLabel)
+        || b.getAttribute(PRIMARY_ACTION) === 'true');
+      const no = controls.filter(b => buttonLabels(b).some(t => REJECT_BTN_RE.test(t)));
+      if (yes.length !== 1 || no.length !== 1 || yes[0] === no[0]) return null;
+      const btn = yes[0], reject = no[0];
+      const txt = scopeText(box), allText = allScopeText(box), chars = scopeLength(box);
+      const head = cardContext(txt, controls).split(/\n+/)[0] || '';
+      return { box, btn, reject, controls, txt, allText, chars, head };
+    };
+    const vetNativeCard = card => {
+      if (!card) return null;
+      const {box, btn, reject, controls, txt, allText, chars, head} = card;
+      const bodyText = controls.reduce((text, b) => {
+        const label = getLbl(b);
+        return label ? text.split(label).join(' ') : text;
+      }, txt).trim();
+      if (!bodyText || chars > LONG_MAX_TEXT || !isClickable(btn) || !isClickable(reject)
+          || box.querySelector('input, textarea, select, [contenteditable="true"]')) return null;
+      const lbl = getLbl(btn);
+      const isSingle = SINGLE_APPROVE_BTN_RE.test(lbl);
+      const isPublish = PUBLISH_BTN_RE.test(lbl), isArchive = ARCHIVE_BTN_RE.test(lbl);
+      if (!isSingle && !isPublish && !isArchive) return null;
+      // A primary action can only confirm an already exact one-time
+      // label, not grant enduring permissions or authorize an unknown verb.
+      if (buttonLabels(btn).some(t => isNativeDecisionLabel(t)
+          && !(isSingle ? SINGLE_APPROVE_BTN_RE.test(t) : isPublish ? PUBLISH_BTN_RE.test(t) : ARCHIVE_BTN_RE.test(t))
+          || REJECT_BTN_RE.test(t))) return null;
+      if (controls.some(b => b !== btn && b.getAttribute(PRIMARY_ACTION) === 'true')) return null;
+      if (chars > 2500 && (!isSingle || !LONG_REJECT_RE.test(getLbl(reject)))) return null;
+      if (!REJECT_BTN_RE.test(getLbl(reject))) return null;
+      // The site-native card itself establishes request context; retain
+      // the explicit publish/archive prompt requirement and V2's full
+      // danger scan, including text outside the visible details region.
+      if (isPublish && (!PUBLISH_PROMPT_RE.test(cardContext(txt, controls)) || !hasPublishContext(txt, controls))) return null;
+      if (isArchive && (!ARCHIVE_PROMPT_RE.test(cardContext(txt, controls)) || !hasArchiveContext(txt, controls))) return null;
+      const kind = isPublish ? 'publish' : isArchive || (ARCHIVE_CONTEXT_RE.test(txt)
+        && /\ballow\s+.{0,40}?\bto\s+archive\b/i.test(txt)) ? 'archive' : 'single';
+      const separated = separatedScopeText(box);
+      const accessibleText = [box.getAttribute('aria-label'), ...controls.flatMap(buttonLabels)].filter(Boolean).join(' ');
+      const buriedDelete = chars > 2500 && window.__museAutoApproveFull !== true && kind !== 'archive'
+        && (DELETE_RE.test(txt) || DELETE_RE.test(allText) || DELETE_RE.test(separated)) && !PUBLISH_RE.test(head);
+      if (isDanger(txt, kind) || isDanger(allText, kind) || isDanger(separated, kind)
+          || isDanger(accessibleText, kind) || buriedDelete) return null;
+      return btn;
+    };
     const isLongBoundary = (box) => {
       const role = box.getAttribute('role') || '';
       if (role === 'dialog' || role === 'alertdialog' || box.tagName === 'DIALOG'
@@ -386,6 +477,7 @@
     };
     // One approval scope -> the single vetted button, or null.
     const vetApprovalScope = (box, maxText) => {
+      if (overlapsNativeCard(box)) return null;
       const txt = scopeText(box);
       if (!txt) return null;
       if (scopeLength(box) > maxText) return vetLongCard(inspectLongCard(box));
@@ -437,6 +529,10 @@
       const host = (location.hostname || '').toLowerCase();
       if (location.protocol !== 'https:' || window !== window.top) return null;
       if (host !== 'muse.ai' && !host.endsWith('.muse.ai')) return null;
+      for (const box of nativeCards()) {
+        const hit = vetNativeCard(inspectNativeCard(box));
+        if (hit && eligible(hit)) return hit;
+      }
       const scopes = Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog, [class*="permission" i], [class*="approval" i], [data-testid*="approval" i], [data-testid*="permission" i]'));
       for (const box of scopes) {
         const r = box.getBoundingClientRect();
@@ -458,6 +554,7 @@
         .filter((b) => isClickable(b)
           && (SINGLE_APPROVE_BTN_RE.test(getLbl(b)) || PUBLISH_BTN_RE.test(getLbl(b)) || ARCHIVE_BTN_RE.test(getLbl(b))));
       for (const btn of affirmatives) {
+        if (nativeCardOf(btn)) continue;
         let parent = btn.parentElement;
         for (let depth = 0; depth < 8 && parent && parent !== document.body; depth++) {
           const hit = vetApprovalScope(parent, 2500);
@@ -547,13 +644,22 @@
     const findManualCards = () => {
       const cards = [];
       const seen = new Set();
+      for (const box of nativeCards()) {
+        const card = inspectNativeCard(box);
+        if (card && !vetNativeCard(card)) {
+          const fp = cardFingerprint(card.txt, card.controls);
+          if (!seen.has(fp)) { seen.add(fp); cards.push({ box, fp }); }
+        }
+      }
       const affirmatives = Array.from(document.querySelectorAll('button, [role="button"]'))
         .filter((b) => isClickable(b)
           && (APPROVE_BTN_RE.test(getLbl(b)) || PUBLISH_BTN_RE.test(getLbl(b))
             || ARCHIVE_BTN_RE.test(getLbl(b))));
       for (const btn of affirmatives) {
+        if (nativeCardOf(btn)) continue;
         let parent = btn.parentElement;
         for (let depth = 0; depth < 8 && parent && parent !== document.body; depth++) {
+          if (overlapsNativeCard(parent)) break;
           const txt = scopeText(parent);
           const boundary = nearestBoundary(btn);
           if (boundary && scopeLength(boundary) > 2500) {
@@ -635,9 +741,11 @@
     // including sensitive/dangerous confirmations and background-hidden WebViews.
     const hasPendingApproval = () => {
       if (findApprovalTarget()) return true;
+      if (nativeCards().some(box => !!inspectNativeCard(box))) return true;
       // Read-only recognition uses the same long-card boundary test,
       // including legitimate cards that Filtered intentionally leaves manual.
       for (const btn of Array.from(document.querySelectorAll('button, [role="button"]')).filter(isNotHidden)) {
+        if (nativeCardOf(btn)) continue;
         if (!APPROVE_BTN_RE.test(getLbl(btn)) && !PUBLISH_BTN_RE.test(getLbl(btn))
             && !ARCHIVE_BTN_RE.test(getLbl(btn))) continue;
         const boundary = nearestBoundary(btn);
@@ -648,7 +756,7 @@
       }
       const scopes = Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog, [class*="permission" i], [class*="approval" i], [class*="confirm" i], [data-testid*="approval" i], [data-testid*="permission" i]'));
       for (const box of scopes) {
-        if (!isNotHidden(box)) continue;
+        if (!isNotHidden(box) || overlapsNativeCard(box)) continue;
         const txt = (box.innerText || box.textContent || '').trim();
         if (!txt || scopeLength(box) > 3000 || !PROMPT_RE.test(txt)) continue;
         if (scopeLength(box) > 2500) {
@@ -673,8 +781,10 @@
           .filter((b) => !b.disabled && isNotHidden(b)
             && (APPROVE_BTN_RE.test(getLbl(b)) || PUBLISH_BTN_RE.test(getLbl(b)) || ARCHIVE_BTN_RE.test(getLbl(b))));
         for (const ab of approveBtns) {
+          if (nativeCardOf(ab)) continue;
           let parent = ab.parentElement;
           for (let depth = 0; depth < 4 && parent && parent !== mainEl; depth++) {
+            if (overlapsNativeCard(parent)) break;
             const siblingBtns = Array.from(parent.querySelectorAll('button, [role="button"]')).filter((b) => !b.disabled && isNotHidden(b));
             if (siblingBtns.length <= 8 && siblingBtns.some((b) => REJECT_BTN_RE.test(getLbl(b)))) {
               const ctxTxt = (parent.innerText || parent.textContent || '').trim();
