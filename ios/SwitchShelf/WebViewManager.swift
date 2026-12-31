@@ -1670,14 +1670,43 @@ enum AutoApproveScript {
       const r = b.getBoundingClientRect();
       return r.width >= 8 && r.height >= 8;
     };
+    // Explicit approval-card boundary (Issue #2): Muse marks a
+    // single approval card with data-hatch-single-approval /
+    // data-maa-approval-id. Inside that boundary the card may carry
+    // a long request (multi-file push, expanded details: 5,580+
+    // chars observed) plus disclosure/copy/file controls that are
+    // not approval choices, so the small-scope text cap and the
+    // total-button cap do not apply there. Every safety rule below
+    // still does: no form fields, exactly one one-time affirmative,
+    // a paired reject, approval wording, Filtered danger check, and
+    // "Always allow" is still never the clicked button. Scopes
+    // without the explicit marker keep the strict caps unchanged,
+    // so a wide ancestor full of unrelated controls still cannot
+    // qualify by walking up.
+    const EXPLICIT_CARD_SELECTOR = '[data-hatch-single-approval], [data-maa-approval-id]';
+    const EXPLICIT_CARD_MAX_TEXT = 20000;
+    const isExplicitCard = (box) => !!(box && box.matches
+      && box.matches(EXPLICIT_CARD_SELECTOR));
     // One approval scope -> the single vetted button, or null.
     const vetApprovalScope = (box, maxText) => {
+      const explicit = isExplicitCard(box);
+      const cap = explicit ? Math.max(maxText, EXPLICIT_CARD_MAX_TEXT) : maxText;
       const txt = (box.innerText || box.textContent || '').trim();
-      if (!txt || txt.length > maxText) return null;
+      if (!txt || txt.length > cap) return null;
       // A card with fields is a form (credentials, amounts, recipients),
       // never a plain tool approval — in Full mode too.
       if (box.querySelector('input, textarea, select, [contenteditable="true"]')) return null;
-      const btns = Array.from(box.querySelectorAll('button, [role="button"]')).filter(isClickable);
+      let btns = Array.from(box.querySelectorAll('button, [role="button"]')).filter(isClickable);
+      if (explicit) {
+        // Only approval-relevant controls count inside an explicit
+        // card: disclosure (expand/collapse details), copy, and
+        // file/navigation controls in expanded details are not
+        // approval choices and must not veto the card. A second
+        // affirmative still fails the exactly-one rule below.
+        btns = btns.filter((b) => APPROVE_BTN_RE.test(getLbl(b))
+          || PUBLISH_BTN_RE.test(getLbl(b)) || ARCHIVE_BTN_RE.test(getLbl(b))
+          || REJECT_BTN_RE.test(getLbl(b)));
+      }
       if (btns.length < 2 || btns.length > 8) return null;
       if (!btns.some((b) => REJECT_BTN_RE.test(getLbl(b)))) return null;
       const singles = btns.filter((b) => SINGLE_APPROVE_BTN_RE.test(getLbl(b)));
@@ -1719,6 +1748,16 @@ enum AutoApproveScript {
       const host = (location.hostname || '').toLowerCase();
       if (location.protocol !== 'https:' || window !== window.top) return null;
       if (host !== 'muse.ai' && !host.endsWith('.muse.ai')) return null;
+      // Explicit single-approval cards first: their own boundary is
+      // the scope, however long the request or expanded details are.
+      const explicitCards = Array.from(document.querySelectorAll(EXPLICIT_CARD_SELECTOR));
+      for (const box of explicitCards) {
+        const r = box.getBoundingClientRect();
+        if (hasLayout() && (r.width < 120 || r.height < 40)) continue;
+        if (!isNotHidden(box)) continue;
+        const hit = vetApprovalScope(box, 2500);
+        if (hit) return hit;
+      }
       const scopes = Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog, [class*="permission" i], [class*="approval" i], [data-testid*="approval" i], [data-testid*="permission" i]'));
       for (const box of scopes) {
         const r = box.getBoundingClientRect();
@@ -1740,6 +1779,14 @@ enum AutoApproveScript {
         .filter((b) => isClickable(b)
           && (SINGLE_APPROVE_BTN_RE.test(getLbl(b)) || PUBLISH_BTN_RE.test(getLbl(b)) || ARCHIVE_BTN_RE.test(getLbl(b))));
       for (const btn of affirmatives) {
+        // Inside an explicit card, that card is the whole scope:
+        // vet it directly (any depth) and never walk past it into
+        // a surrounding container full of unrelated controls.
+        const card = btn.closest ? btn.closest(EXPLICIT_CARD_SELECTOR) : null;
+        if (card) {
+          if (vetApprovalScope(card, 2500) === btn) return btn;
+          continue;
+        }
         let parent = btn.parentElement;
         for (let depth = 0; depth < 8 && parent && parent !== document.body; depth++) {
           const hit = vetApprovalScope(parent, 2500);
@@ -1829,12 +1876,21 @@ enum AutoApproveScript {
           && (APPROVE_BTN_RE.test(getLbl(b)) || PUBLISH_BTN_RE.test(getLbl(b))
             || ARCHIVE_BTN_RE.test(getLbl(b))));
       for (const btn of affirmatives) {
-        let parent = btn.parentElement;
+        // An explicit card is its own scope at any depth, long
+        // text included; otherwise walk up as before.
+        const card = btn.closest ? btn.closest(EXPLICIT_CARD_SELECTOR) : null;
+        let parent = card || btn.parentElement;
         for (let depth = 0; depth < 8 && parent && parent !== document.body; depth++) {
+          const explicit = isExplicitCard(parent);
           const txt = (parent.innerText || parent.textContent || '').trim();
-          if (txt.length > 2500) break;
-          const btns = Array.from(parent.querySelectorAll('button, [role="button"]'))
+          if (txt.length > (explicit ? EXPLICIT_CARD_MAX_TEXT : 2500)) break;
+          let btns = Array.from(parent.querySelectorAll('button, [role="button"]'))
             .filter(isClickable);
+          if (explicit) {
+            btns = btns.filter((b) => APPROVE_BTN_RE.test(getLbl(b))
+              || PUBLISH_BTN_RE.test(getLbl(b)) || ARCHIVE_BTN_RE.test(getLbl(b))
+              || REJECT_BTN_RE.test(getLbl(b)));
+          }
           if (btns.length >= 2 && btns.length <= 8
               && btns.some((b) => REJECT_BTN_RE.test(getLbl(b)))) {
             const lbl = getLbl(btn);
@@ -1850,6 +1906,7 @@ enum AutoApproveScript {
               break;
             }
           }
+          if (explicit) break;
           parent = parent.parentElement;
         }
       }
@@ -1903,6 +1960,21 @@ enum AutoApproveScript {
     // including sensitive/dangerous confirmations and background-hidden WebViews.
     const hasPendingApproval = () => {
       if (findApprovalTarget()) return true;
+      // A long explicit card that is not vetted for clicking
+      // (Filtered danger, form, ambiguous) is still pending.
+      for (const box of Array.from(document.querySelectorAll(EXPLICIT_CARD_SELECTOR))) {
+        if (!isNotHidden(box)) continue;
+        const txt = (box.innerText || box.textContent || '').trim();
+        if (!txt || txt.length > EXPLICIT_CARD_MAX_TEXT || !PROMPT_RE.test(txt)) continue;
+        const btns = Array.from(box.querySelectorAll('button, [role="button"]'))
+          .filter((b) => !b.disabled && isNotHidden(b));
+        const isApprove = (b) => APPROVE_BTN_RE.test(getLbl(b))
+          || (PUBLISH_BTN_RE.test(getLbl(b)) && hasPublishContext(txt, btns))
+          || (ARCHIVE_BTN_RE.test(getLbl(b)) && hasArchiveContext(txt, btns));
+        if (btns.some(isApprove) && btns.some((b) => REJECT_BTN_RE.test(getLbl(b)))) {
+          return true;
+        }
+      }
       const scopes = Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog, [class*="permission" i], [class*="approval" i], [class*="confirm" i], [data-testid*="approval" i], [data-testid*="permission" i]'));
       for (const box of scopes) {
         if (!isNotHidden(box)) continue;

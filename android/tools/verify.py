@@ -662,6 +662,11 @@ check("auto-approve: Review bar detection (exact Review + needs review)",
       all(x in _aa_js for x in ("findReviewBar", "NEEDS_REVIEW_RE",
           "maybeOpenReviewBar", "suppressedReviewSig", "manualFingerprints",
           "closeOpenSheet", "Review: ")))
+check("auto-approve: explicit card boundary, long expanded cards (Issue #2)",
+      all(x in _aa_js for x in ("EXPLICIT_CARD_SELECTOR",
+          "data-hatch-single-approval", "data-maa-approval-id",
+          "EXPLICIT_CARD_MAX_TEXT = 20000", "isExplicitCard",
+          "btn.closest(EXPLICIT_CARD_SELECTOR)")))
 check("auto-approve: opener cooldown shared 15s, click cap kept",
       "now - lastPanelOpenAt >= 15000" in _aa_js
       and "clickTimes.length >= 12" in _aa_js
