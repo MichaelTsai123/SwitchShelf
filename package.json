@@ -13,7 +13,7 @@
     "build:dmg": "bash scripts/build-dmg.sh",
     "build:win": "npm run audit:gate && npm run build:ui && npm run build:mobile && cd windows && npx --yes @tauri-apps/cli@2 build --bundles nsis",
     "start": "npm run build:app && open \"dist/SwitchShelf.app\"",
-    "test": "tsc -p tsconfig.tests.json && node --test dist-tests/tests/account-network.test.js dist-tests/tests/core.test.js dist-tests/tests/group-v19.test.js dist-tests/tests/relay.test.js dist-tests/tests/usage.test.js dist-tests/tests/diagnostics.test.js dist-tests/tests/group-upgrades.test.js dist-tests/tests/shared-spaces.test.js dist-tests/tests/i18n-dom.test.js dist-tests/tests/services.test.js"
+    "test": "tsc -p tsconfig.tests.json && node --test dist-tests/tests/account-network.test.js dist-tests/tests/core.test.js dist-tests/tests/group-v19.test.js dist-tests/tests/relay.test.js dist-tests/tests/usage.test.js dist-tests/tests/diagnostics.test.js dist-tests/tests/group-upgrades.test.js dist-tests/tests/shared-spaces.test.js dist-tests/tests/i18n-dom.test.js dist-tests/tests/services.test.js tests/mobile-auto-approve.test.cjs"
   },
   "keywords": [
     "muse",
