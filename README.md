@@ -25,10 +25,10 @@
 
 <p align="left">
   <strong>English</strong> | <a href="./README.id.md">Bahasa Indonesia</a> ·
-  <a href="https://fallahibagaskara.github.io/switchshelf/">Website</a> ·
+  <a href="https://fallahibagaskara.github.io/SwitchShelf/">Website</a> ·
   <a href="https://github.com/fallahibagaskara/switchshelf/releases/latest">Download (macOS .dmg / Windows .exe / Linux / iOS .ipa / Android .apk)</a> ·
   <a href="./MIGRATION.md">Migrating from Muse Switcher</a> ·
-  <a href="https://fallahibagaskara.github.io/switchshelf/llms.txt">llms.txt</a>
+  <a href="https://fallahibagaskara.github.io/SwitchShelf/llms.txt">llms.txt</a>
 </p>
 
 <p align="center">
@@ -79,7 +79,7 @@ Interface languages: **English and Bahasa Indonesia only**.
   auto-select, compare/adopt.
 - **Per-account proxy** — HTTP/SOCKS5 with username/password auth on desktop,
   iOS, and Android, fail-closed, with a visible badge, exit IP, and Check IP.
-- **Global proxy (desktop)** — Settings → Global proxy sets one
+- **Global proxy (all platforms)** — Settings → Global proxy sets one
   HTTP/SOCKS5 proxy (username/password supported, credentials shown masked)
   for every account that has no proxy of its own. An account's own proxy
   always wins; with no global proxy, blank accounts stay direct / follow

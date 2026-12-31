@@ -25,7 +25,7 @@
 
 <p align="left">
   <a href="./README.md">English</a> | <strong>Bahasa Indonesia</strong> ·
-  <a href="https://fallahibagaskara.github.io/switchshelf/id.html">Website</a> ·
+  <a href="https://fallahibagaskara.github.io/SwitchShelf/id.html">Website</a> ·
   <a href="https://github.com/fallahibagaskara/switchshelf/releases/latest">Unduh (macOS .dmg / Windows .exe / Linux / iOS .ipa / Android .apk)</a> ·
   <a href="./MIGRATION.md">Migrasi dari Muse Switcher</a>
 </p>
@@ -68,7 +68,7 @@ memeriksa hasil kerja Muse), bukan halaman mobile yang dipangkas.
 - **Proxy per akun** — HTTP/SOCKS5 dengan auth username/password di desktop,
   iOS, dan Android, fail-closed, dengan badge yang terlihat, exit IP, dan
   Cek IP.
-- **Proxy global (desktop)** — Pengaturan → Proxy global mengatur satu
+- **Proxy global (semua platform)** — Pengaturan → Proxy global mengatur satu
   proxy HTTP/SOCKS5 (username/password didukung, kredensial ditampilkan
   tersamar) untuk semua akun yang tidak punya proxy sendiri. Proxy akun
   sendiri selalu menang; tanpa proxy global, akun kosong tetap langsung /
