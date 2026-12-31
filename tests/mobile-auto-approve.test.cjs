@@ -299,3 +299,111 @@ test('diagnostics disabled by default', async t => {
   assert.equal(await f.scan(), false);
   assert.deepEqual(await f.page.evaluate(() => window.__museAutoApproveDrainLog()), []);
 });
+// Fixtures use the DOM contract observed in muse-auto-approve-android,
+// plus the user's sanitized desktop card/group structure. No private API.
+const markedAttrs = 'data-testid="hatch-inline-approval-card" data-hatch-approval-surface="panel"';
+const nativeCard = (id, n, opts = {}) => card(id, n, {
+  attrs: markedAttrs, ...opts
+}).replace('id="'+id+'-yes"', 'id="'+id+'-yes" data-hatch-approval-primary-action="true"');
+const detailControls = '<div role="button" aria-expanded="true" aria-controls="details">Code details and content preview</div><div id="details">' +
+  '<button aria-label="Copy">Copy</button>'.repeat(24) + '</div>';
+for (const [title, yes, no] of [
+  ['Allow nekomata to perform this action on your GitHub account?', 'Allow', 'Deny'],
+  ['允許貓宮又奈在你的 GitHub 帳號執行這項操作？', '允許', '拒絕'],
+  ['允許阿芙在 Cloudflare 中執行 Cloudflare API 程式碼？', '允許', '拒絕'],
+  ['Allow Muse to use a new connected service?', 'Allow', 'Deny'],
+]) {
+  test('native expanded: '+title, async t => {
+    const f = await fixture(t, '<div role="dialog"><button>核可工具</button>' +
+      nativeCard('actual', 5500, {title, yes, no, extra:detailControls}) +
+      '<button>Review history</button></div>');
+    assert.equal(await f.pending(), true);
+    assert.equal(await f.scan(), true);
+    assert.deepEqual(await f.clicks(), ['actual-yes']);
+  });
+}
+test('native group does not require data-maa attributes or hardcoded provider', async t => {
+  const f = await fixture(t, nativeCard('group', 5500, {
+    title: '允許代理人在新服務中執行這項操作？', yes: '允許', no: '拒絕',
+    attrs: 'role="group" data-hatch-single-approval data-hatch-approval-surface="panel"', extra:detailControls
+  }));
+  assert.equal(await f.scan(), true);
+  assert.deepEqual(await f.clicks(), ['group-yes']);
+});
+test('native exact card without primary marker still requires unique pair', async t => {
+  const f = await fixture(t, card('mark', 5000, { attrs:markedAttrs, extra:detailControls }));
+  assert.equal(await f.scan(), true);
+  assert.deepEqual(await f.clicks(), ['mark-yes']);
+});
+test('multiple independently marked cards are evaluated separately in both modes', async t => {
+  const f = await fixture(t, '<div role="dialog"><button>核可工具</button>' +
+    nativeCard('risk', 6000,{text:body(6000)+' password'}) +
+    nativeCard('safe', 4500,{extra:detailControls}) + '</div>');
+  assert.equal(await f.scan(), true);
+  assert.deepEqual(await f.clicks(), ['safe-yes']);
+  await f.mode(true,true);
+  assert.equal(await f.scan(1400),true);
+  assert.deepEqual(await f.clicks(), ['safe-yes','risk-yes']);
+});
+for (const [name, options] of [
+  ['two once actions', {extra:'<button>Approve</button>'}],
+  ['permanent option', {extra:'<button>Always allow</button>'}],
+  ['permanent primary', {yes:'Always allow'}],
+  ['unknown primary', {yes:'Submit'}],
+  ['second deny', {extra:'<button>Reject</button>'}],
+  ['form', {extra:'<input type="text">'}],
+  ['no denial', {no:'Other'}],
+  ['contradictory aria', {extra:'<button aria-label="Always allow">Copy</button>'}],
+  ['disabled alternative', {extra:'<button disabled>Approve</button>'}],
+  ['known hidden duplicate', {attrs:markedAttrs+' data-hatch-background-approval-surface="true"'}],
+  ['oversized', {text:body(128000)}],
+]) {
+  test('native rejects '+name+' even in Full', async t => {
+    const f = await fixture(t, nativeCard('unsafe', 5000,options),true);
+    assert.equal(await f.scan(),false);
+    assert.deepEqual(await f.clicks(),[]);
+  });
+}
+for (const word of ['payment','password','api key','send an email','delete the file','sudo command','100 USD','access token','$','付款','密碼']) {
+  test('native Filtered preserves blocked term '+word, async t => {
+    const f = await fixture(t, nativeCard('risk', 5500,{text:body(5500)+' '+word,extra:detailControls}));
+    assert.equal(await f.scan(),false);
+    assert.equal(await f.pending(),true);
+  });
+}
+test('native Filtered scans hidden details even on short cards', async t => {
+  const f = await fixture(t, nativeCard('risk', 500,{hidden:'<div style="display:none"> password </div>'}));
+  assert.equal(await f.scan(),false);
+  assert.equal(await f.pending(),true);
+});
+test('native form cannot evade validation through nested tiny ancestor', async t => {
+  const f = await fixture(t, '<div role="dialog">'+nativeCard('risk',500,{extra:'<input type="text">'})+'</div>',true);
+  assert.equal(await f.scan(),false);
+});
+test('hidden ancestor cannot be clicked even if WebView has no geometry', async t => {
+  const f = await fixture(t, '<div aria-hidden="true">'+nativeCard('hidden',5000)+'</div>',true);
+  await f.page.evaluate(()=>{Object.defineProperty(window,'innerWidth',{value:0,configurable:true});});
+  assert.equal(await f.scan(),false);
+});
+test('identical nested marker wrappers are accepted as one card', async t => {
+  const f = await fixture(t, '<div '+markedAttrs+'>'+nativeCard('nested',5000,{attrs:'role="group" data-hatch-single-approval data-hatch-approval-surface="panel"'})+'</div>');
+  assert.equal(await f.scan(),true);
+  assert.deepEqual(await f.clicks(),['nested-yes']);
+});
+test('nested batch with shared context stays manual until independently understood', async t => {
+  const f = await fixture(t, '<div '+markedAttrs+'><p>password</p>'+nativeCard('nested',5000)+'</div>',true);
+  assert.equal(await f.scan(),false);
+  assert.deepEqual(await f.clicks(),[]);
+});
+test('native card with no body cannot approve', async t => {
+  const f = await fixture(t, '<div '+markedAttrs+'><button>Allow</button> <button>Deny</button></div>',true);
+  assert.equal(await f.scan(),false);
+});
+test('native diagnostic exposes reason and counts only', async t => {
+  const f = await fixture(t,nativeCard('risk',5000,{text:body(5000)+' password privatepayload'}));
+  await f.page.evaluate(()=>{window.__museAutoApproveDiagnostics=true;});
+  assert.equal(await f.scan(),false);
+  const entries = await f.page.evaluate(()=>window.__museAutoApproveLog);
+  assert.ok(entries.some(e=>/^Skip native-danger c=\d+ b=\d+ f$/.test(e.label)));
+  assert.ok(!JSON.stringify(entries).includes('privatepayload'));
+});
