@@ -1551,6 +1551,10 @@ enum AutoApproveScript {
     // {kind: 'review'|'panel', sig, at, clickedAt}. A sheet the user
     // opened themselves is never closed by the watcher.
     let weOpened = null;
+    // Visible approval sheet in which this watcher dispatched an actual
+    // approval. Track DOM identity, not a global "Close" button. Never
+    // dismiss an unrelated sheet or one the user opened just to review.
+    let completedSheet = null;
     // Bar/panel signatures whose card was inspected and left manual
     // (or whose sheet was empty): do not reopen while the signature
     // (bar text incl. any task count, panel label/badge, path) and
@@ -2151,6 +2155,104 @@ enum AutoApproveScript {
       btn.click();
       return true;
     };
+    // A mobile bottom sheet may expose a drag handle but no Close
+    // button. Prefer a verified native dismiss control; only use Escape
+    // on the same isolated modal after its review queue is visibly drained.
+    // This changes dismissal, not the approval policy or click targets.
+    const SHEET_MODAL_SELECTOR = '[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog, [data-vaul-drawer]';
+    const isSheetModal = el => el.getAttribute('role') === 'dialog'
+      || el.getAttribute('role') === 'alertdialog' || el.getAttribute('aria-modal') === 'true'
+      || el.tagName === 'DIALOG' || el.getAttribute('data-vaul-drawer') !== null;
+    const inTree = (node, root) => {
+      for (let p = node; p; p = p.parentElement) if (p === root) return true;
+      return false;
+    };
+    const sheetHeadings = sheet => Array.from(sheet.querySelectorAll('h1, h2, h3, h4, h5, h6, [role="heading"]'))
+      .filter(visibleInTree).map(el => normText(scopeText(el)));
+    const historyLabel = /^(?:approval (?:history|records|log)|review history|核可紀錄|核可記錄|核准紀錄|核准記錄|批准记录|核可记录|审批记录|審批紀錄|承認履歴)$/i;
+    const emptyLabel = /^(?:no pending approvals|no approvals pending|no requests to review|no approvals to review|all caught up|沒有待核可項目|沒有待核可的要求|沒有待審核項目|無待核可項目|没有待审批项目|没有待核可项目)$/i;
+    const sheetLines = sheet => scopeText(sheet).split(/\n+/).map(normText).filter(Boolean);
+    const sheetHasCompletion = sheet => [...sheetHeadings(sheet), ...sheetLines(sheet)]
+      .some(text => historyLabel.test(text) || emptyLabel.test(text));
+    const sheetHasPendingHeading = sheet => [...sheetHeadings(sheet), ...sheetLines(sheet)]
+      .some(text => /^(?:needs? (?:your )?review|pending approvals?|approval requests?|需要檢閱|待核可|待核准|需要審核|需要审核|待审批)(?:\s*\(?\d+\)?)?$/i.test(text));
+    const beginSheetCompletion = (btn, now) => {
+      if (window.__museAutoApproveHidden === true) return;
+      const card = nativeCardOf(btn);
+      // A connected service's panel card is direct evidence of the
+      // approval sheet; a generic inline approval is not. A non-native
+      // card can only associate with a clearly named review modal.
+      for (let p = btn.parentElement; p && p !== document.body; p = p.parentElement) {
+        if (!isSheetModal(p) || !visibleInTree(p)) continue;
+        if (!(card && card.getAttribute('data-hatch-approval-surface') === 'panel')
+            && !sheetHasPendingHeading(p)) continue;
+        completedSheet = { sheet:p, at:now, quietAt:0, path:location.href };
+        return;
+      }
+    };
+    const permanentDecision = /^(?:always allow|always approve|allow always|始終允許|始终允许|總是允許|总是允许|一律允許|一律允许|永久允許|永久允许|永遠允許|永远允许|全部允許|全部允许|常に許可)$/i;
+    const dismissLabel = /^(?:close|dismiss|collapse|close (?:approval|approvals|review)(?: panel| sheet)?|關閉|关闭|收合|收起|關閉核可面板|关闭审批面板|關閉檢閱|關閉面板|收合面板|閉じる|×|✕|✖|x)$/i;
+    const sheetStillPending = sheet => sheetHasPendingHeading(sheet) || hasPendingApproval()
+      || Array.from(sheet.querySelectorAll(MUSE_CARD_SELECTOR)).some(el => isNativeCard(el) && visibleInTree(el))
+      || Array.from(sheet.querySelectorAll('button, [role="button"]')).filter(visibleInTree).some(b =>
+        b.getAttribute(PRIMARY_ACTION) === 'true' || buttonLabels(b).some(t => SINGLE_APPROVE_BTN_RE.test(t)
+          || PUBLISH_BTN_RE.test(t) || ARCHIVE_BTN_RE.test(t) || LONG_REJECT_RE.test(t)
+          || permanentDecision.test(t) || REVIEW_LABEL_RE.test(t) || REVIEW_BAR_LABEL_RE.test(t)));
+    const collapseCompletedSheet = now => {
+      if (!completedSheet) return false;
+      const state = completedSheet;
+      const sheet = state.sheet;
+      const done = () => {
+        completedSheet = null;
+        // Do not fall through to the legacy global closer, including
+        // if the panel is still open and the dismissal had no effect.
+        weOpened = null;
+      };
+      if (window.__museAutoApproveHidden === true || location.href !== state.path
+          || !sheet.isConnected || !visibleInTree(sheet) || now - state.at > 15000) {
+        done();
+        return false;
+      }
+      if (sheetStillPending(sheet) || !sheetHasCompletion(sheet)) {
+        state.quietAt = 0;
+        return true;
+      }
+      if (!state.quietAt) { state.quietAt = now; return true; }
+      if (now - state.quietAt < 1000 || now - state.at < 1500) return true;
+      // Never dismiss with another visible modal (or an active editor).
+      const modals = Array.from(document.querySelectorAll(SHEET_MODAL_SELECTOR)).filter(visibleInTree);
+      if (modals.some(m => m !== sheet && !inTree(sheet,m))) { done(); return true; }
+      const active = document.activeElement;
+      if (active && (['INPUT','TEXTAREA','SELECT'].includes(active.tagName)
+          || active.isContentEditable || active.getAttribute('contenteditable') === 'true')) {
+        done(); return true;
+      }
+      const dismiss = Array.from(sheet.querySelectorAll('button, [role="button"]')).filter(b => {
+        if (!visibleInTree(b) || !isEntryClickable(b) || nativeCardOf(b)) return false;
+        const labels = buttonLabels(b);
+        return labels.length > 0 && labels.every(t => dismissLabel.test(t));
+      });
+      // A visible expanded toggle with aria-controls pointing exactly
+      // to this same sheet is also a safe native dismissal route.
+      const toggles = sheet.id ? Array.from(document.querySelectorAll('button, [role="button"]'))
+        .filter(b => !inTree(b,sheet) && visibleInTree(b) && isEntryClickable(b)
+          && b.getAttribute('aria-expanded') === 'true' && b.getAttribute('aria-controls') === sheet.id
+          && buttonLabels(b).some(t => /^(?:approvals?|approval panel|review panel|核可|核可面板|檢閱|審核|批准|承認)$/i.test(t))) : [];
+      done();
+      if (dismiss.length === 1) { dismiss[0].click(); return true; }
+      if (dismiss.length > 1) return true;
+      if (toggles.length === 1) { toggles[0].click(); return true; }
+      if (toggles.length > 1) return true;
+      // No trustworthy native control. Request dismissal of the
+      // isolated dialog using its normal keyboard event. If the site
+      // ignores an untrusted Escape, leave it open (no blind gestures).
+      if (typeof KeyboardEvent === 'function' && typeof sheet.dispatchEvent === 'function') {
+        sheet.dispatchEvent(new KeyboardEvent('keydown', {
+          key:'Escape', code:'Escape', bubbles:true, cancelable:true
+        }));
+      }
+      return true;
+    };
     const isInSheet = (box) => {
       let el = box;
       for (let depth = 0; depth < 8 && el && el !== document.body; depth++) {
@@ -2468,7 +2570,8 @@ enum AutoApproveScript {
         panelMisses = 0;
         panelDeadUntil = 0;
         rootNoPanelSince = 0;
-        if (mode === 'off') weOpened = null;
+        if (mode === 'off' || completedSheet) weOpened = null;
+        completedSheet = null;
       }
       lastSeenMode = mode;
       return mode;
@@ -2503,8 +2606,10 @@ enum AutoApproveScript {
         const viaPanel = !!(weOpened && weOpened.kind === 'panel'
           && now - weOpened.at < 120000);
         panelMisses = 0;
+        beginSheetCompletion(btn, now);
         btn.click();
         if (weOpened) { weOpened.clickedAt = now; scheduleRescan(); }
+        else if (completedSheet) scheduleRescan();
         window.__museAutoApproveLog.push({
           at: now,
           label: (viaReview ? 'Review: ' : viaPanel ? 'Approvals: ' : '') + getLbl(btn)
@@ -2514,6 +2619,10 @@ enum AutoApproveScript {
         return true;
       }
       emitSkip(skipCandidate, full, now);
+      // A visible sheet with a dispatched approval is closed only after
+      // its own queue is clear. In particular, do not close over a
+      // Filtered/manual card or a temporarily empty render between cards.
+      if (collapseCompletedSheet(now)) return false;
       // No vetted card. A manual card inside a sheet/panel decides
       // what happens next: fingerprint it, close a sheet WE opened
       // back up (visible page included — do not leave the user

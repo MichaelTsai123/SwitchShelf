@@ -407,3 +407,112 @@ test('native diagnostic exposes reason and counts only', async t => {
   assert.ok(entries.some(e=>/^Skip native-danger c=\d+ b=\d+ f$/.test(e.label)));
   assert.ok(!JSON.stringify(entries).includes('privatepayload'));
 });
+
+// Native V3: only dismiss the same visible sheet after it drains.
+// The fixture removes cards in response to a dispatched approval;
+// this models successful DOM transition, not a real server response.
+const reviewSheet = (cards, close = '<button id="dismiss" aria-label="Close">Close</button>', attrs = 'role="dialog"') =>
+  '<div id="review-sheet" '+attrs+'>'+close+'<div id="pending-section"><h2 id="pending-title">需要檢閱</h2>'+cards+
+  '</div><h2 id="approval-history">核可紀錄</h2></div>';
+const removeApproved = async f => f.page.evaluate(() => {
+  document.addEventListener('click', e => {
+    if (e.target.id.endsWith('-yes')) {
+      e.target.closest('section').remove();
+      if (!document.querySelector('[data-testid="hatch-inline-approval-card"]')) document.getElementById('pending-title')?.remove();
+    }
+    if (e.target.id==='dismiss' || e.target.id==='toggle') document.getElementById('review-sheet')?.remove();
+  });
+});
+const settle = async f => { await f.scan(750); await f.scan(1200); };
+test('completed user-opened native sheet closes only after stable empty history', async t => {
+  const f = await fixture(t,reviewSheet(nativeCard('first',5000)));
+  await removeApproved(f);
+  assert.equal(await f.scan(),true);
+  assert.deepEqual(await f.clicks(),['first-yes']);
+  await f.scan(750);assert.deepEqual(await f.clicks(),['first-yes']);
+  await f.scan(1200);assert.deepEqual(await f.clicks(),['first-yes','dismiss']);
+  await f.scan(2000);assert.deepEqual(await f.clicks(),['first-yes','dismiss']);
+});
+test('native V3 drains two independent requests before collapse', async t => {
+  const f=await fixture(t,reviewSheet(nativeCard('first',5000)+nativeCard('second',6000)));
+  await removeApproved(f);
+  assert.equal(await f.scan(),true);
+  assert.equal(await f.scan(750),true);
+  assert.deepEqual(await f.clicks(),['first-yes','second-yes']);
+  await settle(f);
+  assert.deepEqual(await f.clicks(),['first-yes','second-yes','dismiss']);
+});
+test('manual Filtered card stays visible even after another request is allowed', async t => {
+  const f=await fixture(t,reviewSheet(nativeCard('safe',500)+nativeCard('risk',5000,{text:body(5000)+' password'})));
+  await removeApproved(f);
+  assert.equal(await f.scan(),true);
+  await settle(f);await f.scan(16000);
+  assert.deepEqual(await f.clicks(),['safe-yes']);
+});
+test('an unresolved card, including disabled decision buttons, never dismisses', async t => {
+  const f=await fixture(t,reviewSheet(nativeCard('safe',500)+nativeCard('hold',5000,{extra:'<button disabled>Approve</button>'})));
+  await removeApproved(f);
+  assert.equal(await f.scan(),true);
+  await settle(f);await f.scan(16000);
+  assert.deepEqual(await f.clicks(),['safe-yes']);
+});
+test('a newly arrived request resets the quiet interval', async t => {
+  const f=await fixture(t,reviewSheet(nativeCard('first',5000)));
+  await removeApproved(f);
+  assert.equal(await f.scan(),true);
+  await f.scan(750);
+  await f.page.evaluate(markup=>{document.getElementById('pending-section').innerHTML='<h2 id="pending-title">需要檢閱</h2>'+markup;},nativeCard('second',5000));
+  assert.equal(await f.scan(1200),true);
+  assert.deepEqual(await f.clicks(),['first-yes','second-yes']);
+  await settle(f);assert.deepEqual(await f.clicks(),['first-yes','second-yes','dismiss']);
+});
+test('no approval dispatch means no dismissal even with only history', async t => {
+  const f=await fixture(t,reviewSheet(''));
+  await f.page.evaluate(()=>document.getElementById('pending-title')?.remove());
+  await settle(f);assert.deepEqual(await f.clicks(),[]);
+});
+test('off cancels a pending close', async t => {
+  const f=await fixture(t,reviewSheet(nativeCard('first',5000)));
+  await removeApproved(f); await f.scan();
+  await f.mode(false,false);
+  await settle(f);await f.mode(true,false);await settle(f);
+  assert.deepEqual(await f.clicks(),['first-yes']);
+});
+test('sheet cannot dismiss a different modal or click an unrelated Close', async t => {
+  const f=await fixture(t,reviewSheet(nativeCard('first',5000), '')+'<div id="other" role="dialog"><button id="other-close">Close</button></div>');
+  await removeApproved(f);
+  await f.scan();await settle(f);
+  assert.deepEqual(await f.clicks(),['first-yes']);
+});
+test('missing completion evidence does not dismiss', async t => {
+  const f=await fixture(t,reviewSheet(nativeCard('first',5000)));
+  await removeApproved(f);await f.page.evaluate(()=>document.getElementById('approval-history').remove());
+  await f.scan();await settle(f);await f.scan(16000);
+  assert.deepEqual(await f.clicks(),['first-yes']);
+});
+test('verified exact expanded toggle for the same sheet can close it', async t => {
+  const f=await fixture(t,'<button id="toggle" aria-controls="review-sheet" aria-expanded="true">核可</button>'+reviewSheet(nativeCard('first',5000),''));
+  await removeApproved(f);await f.scan();await settle(f);
+  assert.deepEqual(await f.clicks(),['first-yes','toggle']);
+});
+test('no close or toggle: request one Escape only on the isolated sheet', async t => {
+  const f=await fixture(t,reviewSheet(nativeCard('first',5000),'','role="dialog" data-vaul-drawer'));
+  await removeApproved(f);
+  await f.page.evaluate(()=>{
+    const sheet=document.getElementById('review-sheet');
+    window.escapes=[];
+    if (typeof sheet.addEventListener==='function') sheet.addEventListener('keydown',e=>{if(e.key==='Escape')window.escapes.push(e.key);});
+    else {
+      window.KeyboardEvent=function(type,params){Object.assign(this,params,{type});};
+      sheet.dispatchEvent=e=>{if(e.key==='Escape')window.escapes.push(e.key);};
+    }
+  });
+  await f.scan();await settle(f);await f.scan(2500);
+  assert.deepEqual(await f.clicks(),['first-yes']);
+  assert.deepEqual(await f.page.evaluate(()=>window.escapes),['Escape']);
+});
+test('two competing close controls fail closed', async t => {
+  const f=await fixture(t,reviewSheet(nativeCard('first',5000),'<button id="a">Close</button><button id="b">Dismiss</button>'));
+  await removeApproved(f);await f.scan();await settle(f);
+  assert.deepEqual(await f.clicks(),['first-yes']);
+});
